@@ -7200,12 +7200,19 @@ class Model(nn.Module):
             k.endswith("conv1d.weight") and v.shape[-1] != 1 for k, v in weights.items()
         ) or any(k.startswith("model.language_model.") for k in weights)
 
+        ngram_sidecar = getattr(self.language_model.args, "ngram_sidecar", False)
         out = {}
         stacked: dict[str, dict[int, mx.array]] = {}
         for k, v in weights.items():
             if k.startswith("model.visual.") or k.startswith("vision_tower."):
                 continue
             if k.startswith("mtp."):
+                continue
+            if ngram_sidecar and (
+                ".ngram_embedding.shards." in k
+                or ".ngram_embedding.shard_" in k
+                or k.endswith(".ngram_embedding.weight_scale")
+            ):
                 continue
             if k.startswith("model.language_model."):
                 k = k.replace("model.language_model.", "language_model.model.", 1)
