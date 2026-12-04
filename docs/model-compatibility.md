@@ -19,6 +19,19 @@ template. Other Laguna variants — including the earlier uniform-4bit build —
 remain blocked until they have their own construction-time validation and
 runtime evidence.
 
+## Serving cached Hugging Face snapshots
+
+`mtplx serve --model <repo-id>` checks configured MTPLX model libraries and
+then the shared Hugging Face cache (`HF_HUB_CACHE` or `HF_HOME/hub`). It reuses
+a complete snapshot in place. Pass the snapshot directory to select an exact
+cached revision explicitly. The model still has to meet its runtime and tensor
+layout requirements.
+
+Qwen4 packs configured with `ngram_sidecar: true` load their n-gram data from
+`ngram-table.safetensors`. The weight sanitizer skips the corresponding inline
+shard tensors and scale for these packs. Tiny parity models with sidecars
+disabled can still assemble their inline `shard_N.weight` tensors.
+
 ## Embedded MTP heads and third-party loaders (#306)
 
 An MTPLX-branded pack stores its MTP head as a standalone `mtp.safetensors`

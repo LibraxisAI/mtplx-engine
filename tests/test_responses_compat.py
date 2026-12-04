@@ -11,7 +11,7 @@ pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient
 
 from mtplx.server import openai
-from mtplx.server import responses as responses_api
+from mtplx.server.protocols import responses as responses_api
 from mtplx.server.openai import create_app
 from tests.test_server_openai import (
     CaptureTokenizer,
@@ -605,13 +605,11 @@ def test_stream_final_usage_preserves_bounded_reasoning_tokens():
     async def collect() -> list[str]:
         return [
             frame
-            async for frame in responses_api.stream_from_chat_sse(
+            async for frame in responses_api.responses_stream_from_chat_sse(
                 chat_sse(),
                 response_id="resp_test",
                 model="mtplx",
-                response_fields={},
-                custom_tool_names=set(),
-                namespace_functions={},
+                request=responses_api.ResponsesRequest(input="hi", stream=True),
             )
         ]
 
@@ -636,13 +634,11 @@ def test_stream_emits_keepalive_event_while_prefill_runs():
     async def collect() -> list[str]:
         return [
             frame
-            async for frame in responses_api.stream_from_chat_sse(
+            async for frame in responses_api.responses_stream_from_chat_sse(
                 chat_sse(),
                 response_id="resp_keepalive",
                 model="mtplx",
-                response_fields={},
-                custom_tool_names=set(),
-                namespace_functions={},
+                request=responses_api.ResponsesRequest(input="hi", stream=True),
             )
         ]
 
@@ -672,13 +668,11 @@ def test_stream_reuses_one_created_at_for_response_lifecycle():
     async def collect() -> list[str]:
         return [
             frame
-            async for frame in responses_api.stream_from_chat_sse(
+            async for frame in responses_api.responses_stream_from_chat_sse(
                 chat_sse(),
                 response_id="resp_created_at",
                 model="mtplx",
-                response_fields={},
-                custom_tool_names=set(),
-                namespace_functions={},
+                request=responses_api.ResponsesRequest(input="hi", stream=True),
             )
         ]
 
@@ -942,9 +936,7 @@ def test_duplicate_top_level_tool_names_fail_before_inference_or_reclassificatio
 @pytest.mark.parametrize(
     ("body", "message"),
     [
-        ({"input": "hi", "previous_response_id": "resp_old"}, "previous_response_id"),
         ({"input": "hi", "background": True}, "background=true"),
-        ({"input": "hi", "store": True}, "store=true"),
         ({"input": "hi", "conversation": "conv_123"}, "unsupported field(s)"),
         (
             {"input": "hi", "tools": [{"type": "tool_search"}]},
@@ -968,7 +960,7 @@ def test_duplicate_top_level_tool_names_fail_before_inference_or_reclassificatio
         ),
     ],
 )
-def test_unsupported_or_stateful_requests_fail_precisely(body, message):
+def test_unsupported_requests_fail_precisely(body, message):
     response = TestClient(create_app(_fake_state())).post("/v1/responses", json=body)
 
     assert response.status_code == 400

@@ -13,7 +13,7 @@ import json
 
 import pytest
 
-from mtplx.server import responses as r
+from mtplx.server.protocols import responses as r
 
 DATA = (
     "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8"
@@ -149,11 +149,10 @@ def test_streamed_answer_after_tool_image():
         conversion = convert(tool_items(output=[IMG]), stream=True)
         frames = [
             frame
-            async for frame in r.stream_from_chat_sse(
+            async for frame in r.responses_stream_from_chat_sse(
                 chunks(), response_id="resp_test", model="test",
-                response_fields=conversion.response_fields,
-                custom_tool_names=conversion.custom_tool_names,
-                namespace_functions=conversion.namespace_functions,
+                request=r.ResponsesRequest(input=tool_items(output=[IMG]), stream=True),
+                conversion=conversion,
             )
         ]
         events = [json.loads(f.split("data: ", 1)[1]) for f in frames if "data: " in f]

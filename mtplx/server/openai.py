@@ -44,14 +44,15 @@ import uuid
 import weakref
 import webbrowser
 from collections import Counter, OrderedDict, deque
+from collections.abc import AsyncIterator
 from concurrent.futures import Future
-from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
+from contextlib import aclosing, asynccontextmanager, contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass, is_dataclass, replace
 from enum import Enum
 from pathlib import Path
 from queue import Empty
 from threading import Condition, Event, Lock, Thread, Timer
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Any, Awaitable, Callable, Iterable, Mapping, Sequence
 
 import numpy as np
 
@@ -166,6 +167,48 @@ from mtplx.server.request_policy import (
     BackgroundBusyBypass,
     resolve_request_policy,
 )
+from mtplx.server.web_tools import (
+    HOSTED_WEB_CONTRACT,
+    MAX_HOSTED_WEB_ROUNDS,
+    AccumulatedToolCall,
+    ToolSessionState,
+    accumulate_tool_call_delta,
+    add_web_argument,
+    dispatch_hosted_web_tool,
+    hosted_tool_call_arguments,
+    hosted_tool_call_name,
+    hosted_web_tool_definitions,
+    should_host_web_tools,
+    tool_calls_from_accumulator,
+    usable_hosted_tool_calls,
+)
+from mtplx.server.core import (
+    GenerationTurn,
+    OutputItemStarted,
+    ReasoningDelta,
+    TextDelta,
+    ToolCallDelta,
+    TurnCancelled,
+    TurnCompleted,
+    TurnEvent,
+    TurnFailed,
+    TurnHeartbeat,
+    TurnKeepAlive,
+    TurnStarted,
+    UsageUpdate,
+)
+from mtplx.server.protocols.responses import (
+    ResponseRegistry,
+    ResponseStoreError,
+    ResponsesProtocolError,
+    ResponsesRequest,
+    response_failure_envelope,
+    response_from_chat_completion,
+    response_output_to_chat_messages,
+    translate_request as translate_responses_request,
+    responses_stream_from_turn_events,
+)
+from mtplx.server.core.generation_turn import TurnState
 from mtplx.server.response_envelope import build_generation_result
 from mtplx.profiles import (
     DEFAULT_HF_MODEL_ID,
@@ -244,7 +287,6 @@ from mtplx.server.mtp_batch import (
     MTPBatchJob,
 )
 from mtplx.server import request_spans
-from mtplx.server import responses as responses_api
 from mtplx.server.omlx_bridge import (
     ToolCallStreamFilter as OMLXToolCallStreamFilter,
     extract_thinking as omlx_extract_thinking,
@@ -844,6 +886,7 @@ class _AttributedCancelEvent(Event):
 
 _CANCEL_ORIGIN_VIA = {
     "post_endpoint": "POST /v1/mtplx/cancel",
+    "responses_cancel": "POST /v1/responses/{id}/cancel",
     "client_disconnect": "client disconnect",
     "stop_sequence": "stop-sequence completion",
     "early_tool_finish": "server tool-call finalization",
@@ -901,6 +944,203 @@ async def _monitor_request_disconnect(
             return True
         await asyncio.sleep(max(0.01, float(poll_s)))
     return False
+
+
+@dataclass(frozen=True, slots=True)
+class _ChatTurnFrame:
+    events: tuple[TurnEvent, ...]
+    wire: str
+
+
+class _GenerationTurnStream:
+    """Pull generation at the renderer's cadence, without a second driver task.
+
+    The same emitted frame supplies protocol-neutral events and the original
+    Chat bytes. Chat retains its cached delta envelope and exact wire shape.
+    Other protocols consume typed events without parsing Chat SSE.
+    """
+
+    def __init__(
+        self, turn: GenerationTurn, frames: AsyncIterator[_ChatTurnFrame]
+    ) -> None:
+        self.turn = turn
+        self._source = frames
+
+    async def _frames(self) -> AsyncIterator[_ChatTurnFrame]:
+        try:
+            async with aclosing(self._source) as source:
+                async for frame in source:
+                    for event in frame.events:
+                        if isinstance(event, TurnStarted):
+                            self.turn.start(event)
+                        elif isinstance(event, TurnCompleted):
+                            self.turn.complete(event)
+                        elif isinstance(event, TurnFailed):
+                            self.turn.fail(event)
+                        elif isinstance(event, TurnCancelled):
+                            self.turn.cancel(event)
+                        else:
+                            self.turn.emit(event)
+                    yield frame
+        except (asyncio.CancelledError, GeneratorExit):
+            if self.turn.state == TurnState.STARTED:
+                self.turn.cancel(TurnCancelled(reason="client_disconnected"))
+            raise
+        if self.turn.state != TurnState.TERMINAL:
+            self.turn.fail(
+                TurnFailed(
+                    error="generation driver ended without a terminal event",
+                    code="driver_eof_without_terminal",
+                )
+            )
+
+    async def events(self) -> AsyncIterator[TurnEvent]:
+        subscriber = self.turn.subscribe()
+        async with aclosing(self._frames()) as frames:
+            async for frame in frames:
+                if self.turn.state != TurnState.TERMINAL:
+                    for event in subscriber.drain_nowait():
+                        yield event
+        # The source has finished cleanup (including stream-error telemetry)
+        # before a protocol emits its terminal response.
+        for event in subscriber.drain_nowait():
+            yield event
+
+    async def chat_sse(self) -> AsyncIterator[str]:
+        async with aclosing(self._frames()) as frames:
+            async for frame in frames:
+                if frame.wire:
+                    yield frame.wire
+
+
+class _TurnStreamingResponse(StreamingResponse):
+    async def stream_response(self, send: Any) -> None:
+        # A transport can fail after __anext__ but before the next pull.
+        # Explicitly close the generator so its cancellation/metrics run now.
+        async with aclosing(self.body_iterator):
+            await super().stream_response(send)
+
+
+class _HostedWebTurnStream:
+    """Composite turn that hides hosted web tool rounds from the wire."""
+
+    def __init__(self, factory: Callable[[], AsyncIterator[TurnEvent]]) -> None:
+        self._factory = factory
+
+    async def events(self) -> AsyncIterator[TurnEvent]:
+        async with aclosing(self._factory()) as events:
+            async for event in events:
+                yield event
+
+
+def _is_turn_stream(value: Any) -> bool:
+    events = getattr(value, "events", None)
+    return callable(events)
+
+
+async def _chat_payloads_from_turn_events(
+    events: AsyncIterator[TurnEvent],
+) -> AsyncIterator[dict[str, Any] | TurnKeepAlive]:
+    started: TurnStarted | None = None
+
+    def payload(delta: dict[str, Any], finish_reason: str | None = None) -> dict[str, Any]:
+        frame = {"choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]}
+        if started is not None:
+            frame = {
+                "id": started.response_id,
+                "object": "chat.completion.chunk",
+                "created": started.created,
+                "model": started.model,
+                **frame,
+            }
+        return frame
+
+    async for event in events:
+        if isinstance(event, TurnStarted):
+            started = event
+            yield payload({"role": "assistant"})
+        elif isinstance(event, TurnKeepAlive):
+            yield event
+        elif isinstance(event, TurnHeartbeat):
+            yield {**payload({}), "mtplx_progress": _json_safe(event.payload or {})}
+        elif isinstance(event, ReasoningDelta):
+            yield payload({"reasoning_content": event.delta})
+        elif isinstance(event, TextDelta):
+            yield payload({"content": event.delta})
+        elif isinstance(event, ToolCallDelta):
+            function: dict[str, Any] = {}
+            if event.name is not None:
+                function["name"] = event.name
+            if event.name is not None or event.arguments_delta:
+                function["arguments"] = event.arguments_delta
+            tool = {"index": event.index, "type": "function", "function": function}
+            if event.call_id is not None:
+                tool["id"] = event.call_id
+            yield payload({"tool_calls": [tool]})
+        elif isinstance(event, TurnCompleted):
+            result = payload({}, event.finish_reason)
+            if event.usage is not None:
+                usage: dict[str, Any] = {
+                    "prompt_tokens": event.usage.prompt_tokens,
+                    "completion_tokens": event.usage.completion_tokens,
+                    "total_tokens": event.usage.prompt_tokens + event.usage.completion_tokens,
+                }
+                if event.usage.cached_prompt_tokens is not None:
+                    usage["prompt_tokens_details"] = {
+                        "cached_tokens": event.usage.cached_prompt_tokens
+                    }
+                if event.usage.reasoning_tokens is not None:
+                    usage["completion_tokens_details"] = {
+                        "reasoning_tokens": event.usage.reasoning_tokens
+                    }
+                result["usage"] = usage
+            if event.mtplx_stats is not None:
+                result["mtplx_stats"] = event.mtplx_stats
+            if event.timings is not None:
+                result["timings"] = event.timings
+            yield result
+            return
+        elif isinstance(event, TurnFailed):
+            yield {
+                **payload({}, "error"),
+                **_openai_error_content(
+                    event.error,
+                    status_code=event.status_code,
+                    code=event.code or "server_error",
+                    error_type=event.error_type,
+                    detail=event.detail,
+                ),
+            }
+            return
+        elif isinstance(event, TurnCancelled):
+            yield {
+                **payload({}, "error"),
+                **_openai_error_content(
+                    event.reason, status_code=499, code="request_cancelled"
+                ),
+            }
+            return
+
+    yield {
+        **payload({}, "error"),
+        **_openai_error_content(
+            "generation event stream ended without a terminal event",
+            status_code=500,
+            code="driver_eof_without_terminal",
+        ),
+    }
+
+
+async def _chat_stream_from_turn_events(
+    events: AsyncIterator[TurnEvent],
+) -> AsyncIterator[str]:
+    async with aclosing(events):
+        async for payload in _chat_payloads_from_turn_events(events):
+            if isinstance(payload, TurnKeepAlive):
+                yield SSE_KEEPALIVE_COMMENT
+            else:
+                yield f"data: {json.dumps(payload)}\n\n"
+    yield "data: [DONE]\n\n"
 
 
 def _comma_floats(value: str) -> tuple[float, ...]:
@@ -1899,6 +2139,331 @@ class ChatCompletionRequest(BaseModel):
     # Internal adapter control: Responses clients must never receive the
     # browser-facing MTPLX TPS footer as model output.
     suppress_stats_footer: bool = False
+
+
+def _prepare_hosted_web_request(
+    request: ChatCompletionRequest,
+) -> ChatCompletionRequest:
+    if request.tool_choice == "none":
+        return request
+    updates: dict[str, Any] = {}
+    if not request.tools:
+        updates["tools"] = hosted_web_tool_definitions()
+        updates["tool_choice"] = (
+            request.tool_choice if request.tool_choice is not None else "auto"
+        )
+    messages = list(request.messages)
+    already = any(
+        getattr(message, "role", None) == "system"
+        and HOSTED_WEB_CONTRACT in str(getattr(message, "content", "") or "")
+        for message in messages
+    )
+    if not already and should_host_web_tools(updates.get("tools", request.tools)):
+        updates["messages"] = [
+            ChatMessage(role="system", content=HOSTED_WEB_CONTRACT),
+            *messages,
+        ]
+    if not updates:
+        return request
+    return request.model_copy(update=updates)
+
+
+def _assistant_message_from_tool_round(
+    *,
+    content: str,
+    tool_calls: list[dict[str, Any]],
+) -> ChatMessage:
+    return ChatMessage(
+        role="assistant",
+        content=content or None,
+        tool_calls=tool_calls,
+    )
+
+
+def _tool_result_message(*, call_id: str, content: str) -> ChatMessage:
+    return ChatMessage(role="tool", content=content, tool_call_id=call_id)
+
+
+def _rebinding_cancel_binder(
+    bind_cancel: Callable[[Callable[[], Any]], Any] | None,
+) -> Callable[[Callable[[], Any]], Any] | None:
+    """One Responses cancel slot can cover sequential hosted-web generations."""
+
+    if bind_cancel is None:
+        return None
+    lock = Lock()
+    current_cancel: Callable[[], Any] | None = None
+    registered = False
+    cancelled = False
+
+    def forward() -> None:
+        nonlocal cancelled
+        with lock:
+            cancelled = True
+            cancel = current_cancel
+        if cancel is not None:
+            cancel()
+
+    def bind(cancel: Callable[[], Any]) -> Any:
+        nonlocal current_cancel, registered
+        with lock:
+            current_cancel = cancel
+            already_registered = registered
+            registered = True
+            was_cancelled = cancelled
+        if was_cancelled:
+            cancel()
+        return True if already_registered else bind_cancel(forward)
+
+    return bind
+
+
+def _execute_hosted_web_calls(
+    tool_calls: list[dict[str, Any]],
+    *,
+    session: ToolSessionState,
+) -> list[ChatMessage]:
+    messages: list[ChatMessage] = []
+    for tool_call in tool_calls:
+        name = hosted_tool_call_name(tool_call)
+        call_id = str(tool_call.get("id") or f"call_{uuid.uuid4().hex[:24]}")
+        result = dispatch_hosted_web_tool(
+            name,
+            hosted_tool_call_arguments(tool_call),
+            session=session,
+        )
+        messages.append(_tool_result_message(call_id=call_id, content=result))
+    return messages
+
+
+def _json_choice_payload(response: Any) -> dict[str, Any] | None:
+    if not isinstance(response, JSONResponse):
+        return None
+    try:
+        payload = json.loads(response.body)
+    except Exception:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return None
+    choice = choices[0]
+    return choice if isinstance(choice, dict) else None
+
+
+async def _run_hosted_web_chat_completions(
+    impl: Callable[..., Awaitable[Any]],
+    raw_request: Request,
+    request: ChatCompletionRequest,
+    *,
+    return_turn: bool,
+    bind_cancel: Callable[[Callable[[], Any]], Any] | None = None,
+) -> Any:
+    bind_cancel = _rebinding_cancel_binder(bind_cancel)
+    prepared = _prepare_hosted_web_request(request)
+    if prepared.tool_choice == "none" or not should_host_web_tools(prepared.tools):
+        return await impl(
+            raw_request,
+            prepared,
+            hosted_round=True,
+            return_turn=return_turn,
+            bind_cancel=bind_cancel,
+        )
+    if prepared.stream or return_turn:
+        first_turn = await impl(
+            raw_request, prepared, hosted_round=True, return_turn=True, bind_cancel=bind_cancel
+        )
+        if not _is_turn_stream(first_turn):
+            return first_turn
+        stream = _HostedWebTurnStream(
+            lambda: _hosted_web_turn_events(
+                impl,
+                raw_request,
+                prepared,
+                bind_cancel=bind_cancel,
+                first_turn=first_turn,
+            )
+        )
+        if return_turn:
+            return stream
+        return _TurnStreamingResponse(
+            _chat_stream_from_turn_events(stream.events()),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
+    return await _hosted_web_json_loop(
+        impl,
+        raw_request,
+        prepared,
+        bind_cancel=bind_cancel,
+    )
+
+
+async def _hosted_web_json_loop(
+    impl: Callable[..., Awaitable[Any]],
+    raw_request: Request,
+    request: ChatCompletionRequest,
+    *,
+    bind_cancel: Callable[[Callable[[], Any]], Any] | None,
+) -> Any:
+    messages = list(request.messages)
+    session = ToolSessionState()
+    last_response: Any = None
+    for round_index in range(MAX_HOSTED_WEB_ROUNDS + 1):
+        tool_choice: Any = "none" if round_index == MAX_HOSTED_WEB_ROUNDS else request.tool_choice
+        round_request = request.model_copy(
+            update={
+                "messages": messages,
+                "stream": False,
+                "tool_choice": tool_choice,
+            }
+        )
+        last_response = await impl(
+            raw_request,
+            round_request,
+            hosted_round=True,
+            return_turn=False,
+            bind_cancel=bind_cancel,
+        )
+        choice = _json_choice_payload(last_response)
+        if choice is None:
+            return last_response
+        message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
+        raw_tool_calls = message.get("tool_calls") if isinstance(message, dict) else None
+        tool_calls = usable_hosted_tool_calls(
+            raw_tool_calls,
+            fallback_query=_last_user_text(messages),
+            saw_tool_attempt=bool(raw_tool_calls),
+            finish_reason=str(choice.get("finish_reason") or ""),
+        )
+        if not (round_index < MAX_HOSTED_WEB_ROUNDS and tool_calls):
+            return last_response
+        assistant_content = str(message.get("content") or "")
+        messages = [
+            *messages,
+            _assistant_message_from_tool_round(
+                content=assistant_content,
+                tool_calls=tool_calls,
+            ),
+            *await asyncio.to_thread(_execute_hosted_web_calls, tool_calls, session=session),
+        ]
+    return last_response
+
+
+async def _hosted_web_turn_events(
+    impl: Callable[..., Awaitable[Any]],
+    raw_request: Request,
+    request: ChatCompletionRequest,
+    *,
+    bind_cancel: Callable[[Callable[[], Any]], Any] | None,
+    first_turn: Any = None,
+) -> AsyncIterator[TurnEvent]:
+    request = _prepare_hosted_web_request(request)
+    messages = list(request.messages)
+    session = ToolSessionState()
+    started_emitted = False
+    for round_index in range(MAX_HOSTED_WEB_ROUNDS + 1):
+        tool_choice: Any = "none" if round_index == MAX_HOSTED_WEB_ROUNDS else request.tool_choice
+        round_request = request.model_copy(
+            update={
+                "messages": messages,
+                "stream": True,
+                "tool_choice": tool_choice,
+            }
+        )
+        try:
+            inner = first_turn if round_index == 0 and first_turn is not None else await impl(
+                raw_request,
+                round_request,
+                hosted_round=True,
+                return_turn=True,
+                bind_cancel=bind_cancel,
+            )
+        except HTTPException as exc:
+            yield TurnFailed(
+                error=_http_exception_message(exc),
+                code="insufficient_memory" if exc.status_code == 507 else "hosted_web_generation_failed",
+                status_code=exc.status_code,
+                detail=_http_exception_detail_payload(exc),
+            )
+            return
+        if not _is_turn_stream(inner):
+            detail = "hosted web generation failed"
+            if isinstance(inner, JSONResponse):
+                try:
+                    payload = json.loads(inner.body)
+                    detail = str(payload.get("detail") or payload.get("error") or detail)
+                except Exception:
+                    pass
+            yield TurnFailed(error=detail, code="hosted_web_generation_failed")
+            return
+        acc: list[AccumulatedToolCall] = []
+        text_parts: list[str] = []
+        completed: TurnCompleted | None = None
+        saw_tool_attempt = False
+        async with aclosing(inner.events()) as events:
+            async for event in events:
+                if isinstance(event, TurnStarted):
+                    if not started_emitted:
+                        started_emitted = True
+                        yield event
+                    continue
+                if isinstance(event, OutputItemStarted) and event.kind == "tool":
+                    # Responses treats this as an empty function_call. Hide it
+                    # until we either execute the hosted tool or finish.
+                    saw_tool_attempt = True
+                    continue
+                if isinstance(event, ToolCallDelta):
+                    saw_tool_attempt = True
+                    accumulate_tool_call_delta(
+                        acc,
+                        index=event.index,
+                        call_id=event.call_id,
+                        name=event.name,
+                        arguments_delta=event.arguments_delta,
+                    )
+                    continue
+                if isinstance(event, TextDelta):
+                    text_parts.append(event.delta)
+                    if round_index == MAX_HOSTED_WEB_ROUNDS:
+                        yield event
+                    continue
+                if isinstance(event, TurnCompleted):
+                    completed = event
+                    continue
+                if isinstance(event, (TurnFailed, TurnCancelled)):
+                    yield event
+                    return
+                yield event
+        tool_calls = usable_hosted_tool_calls(
+            tool_calls_from_accumulator(acc),
+            fallback_query=_last_user_text(messages),
+            saw_tool_attempt=saw_tool_attempt,
+            finish_reason=completed.finish_reason if completed is not None else None,
+        )
+        if round_index < MAX_HOSTED_WEB_ROUNDS and tool_calls:
+            yield TurnHeartbeat(payload={"web": True, "phase": "tools"})
+            messages = [
+                *messages,
+                _assistant_message_from_tool_round(
+                    content="".join(text_parts),
+                    tool_calls=tool_calls,
+                ),
+                *await asyncio.to_thread(
+                    _execute_hosted_web_calls, tool_calls, session=session
+                ),
+            ]
+            continue
+        if round_index < MAX_HOSTED_WEB_ROUNDS and text_parts:
+            # Text held during tool selection is only public on the final round.
+            yield TextDelta(delta="".join(text_parts))
+        if completed is not None:
+            yield completed
+        return
 
 
 @dataclass
@@ -7612,6 +8177,41 @@ async def _iter_sse_data(body_iterator: Any):
 
 
 async def _anthropic_stream_from_openai_sse(body_iterator: Any, *, model: str):
+    async def payloads():
+        async for data in _iter_sse_data(body_iterator):
+            if data.startswith(":"):
+                yield TurnKeepAlive()
+            elif data == "[DONE]":
+                return
+            else:
+                try:
+                    yield json.loads(data)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"failed to parse upstream SSE chunk: {exc}") from exc
+
+    try:
+        async for frame in _anthropic_stream_from_payloads(payloads(), model=model):
+            yield frame
+    finally:
+        if hasattr(body_iterator, "aclose"):
+            with suppress(Exception):
+                await body_iterator.aclose()
+
+
+async def _anthropic_stream_from_turn_events(
+    events: AsyncIterator[TurnEvent], *, model: str
+) -> AsyncIterator[str]:
+    async with aclosing(events):
+        async with aclosing(_anthropic_stream_from_payloads(
+            _chat_payloads_from_turn_events(events), model=model
+        )) as frames:
+            async for frame in frames:
+                yield frame
+
+
+async def _anthropic_stream_from_payloads(
+    payloads: AsyncIterator[dict[str, Any] | TurnKeepAlive], *, model: str
+) -> AsyncIterator[str]:
     message_id = "msg_" + uuid.uuid4().hex
     next_block_index = 0
     active_text_index: int | None = None
@@ -7656,8 +8256,8 @@ async def _anthropic_stream_from_openai_sse(body_iterator: Any, *, model: str):
         )
 
     try:
-        async for data in _iter_sse_data(body_iterator):
-            if data.startswith(":"):
+        async for payload in payloads:
+            if isinstance(payload, TurnKeepAlive):
                 # Keep-alive comment from the inner OpenAI stream (#358),
                 # which flows only pre-first-token (long prefill). Neither
                 # raw SSE comments nor protocol `ping` events reset Claude
@@ -7696,27 +8296,6 @@ async def _anthropic_stream_from_openai_sse(body_iterator: Any, *, model: str):
                         },
                     )
                 continue
-            if data == "[DONE]":
-                break
-            try:
-                payload = json.loads(data)
-            except json.JSONDecodeError as exc:
-                _log_stream_error(
-                    exc,
-                    request_id=message_id,
-                    path="/v1/messages",
-                )
-                yield _anthropic_sse(
-                    "error",
-                    {
-                        "type": "error",
-                        "error": {
-                            "type": "api_error",
-                            "message": f"failed to parse upstream SSE chunk: {exc}",
-                        },
-                    },
-                )
-                return
             if "error" in payload:
                 error = payload.get("error") or {}
                 yield _anthropic_sse(
@@ -7889,13 +8468,6 @@ async def _anthropic_stream_from_openai_sse(body_iterator: Any, *, model: str):
             },
         )
         return
-    finally:
-        if hasattr(body_iterator, "aclose"):
-            try:
-                await body_iterator.aclose()
-            except Exception:
-                pass
-
     if active_text_index is not None:
         yield stop_content_block(active_text_index)
     if active_thinking_index is not None:
@@ -18306,7 +18878,8 @@ def _opencode_title_response(
     response_id: str,
     created: int,
     request_max_tokens: int | None,
-) -> Response:
+    return_turn: bool = False,
+) -> Response | _GenerationTurnStream:
     title = _opencode_fast_title(request)
     stats = {
         "opencode_title_fast_path": True,
@@ -18335,7 +18908,7 @@ def _opencode_title_response(
     }
     if request.stream:
 
-        def stream():
+        async def stream() -> AsyncIterator[_ChatTurnFrame]:
             first = {
                 "id": response_id,
                 "object": "chat.completion.chunk",
@@ -18363,11 +18936,21 @@ def _opencode_title_response(
                 "usage": usage,
                 "mtplx_stats": stats,
             }
-            for payload in (first, content, done):
-                yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
-            yield "data: [DONE]\n\n"
+            usage_event = UsageUpdate(0, stats["completion_tokens"])
+            for payload, events in (
+                (first, (TurnStarted(response_id, model, created),)),
+                (content, (TextDelta(title),)),
+                (done, (usage_event, TurnCompleted("stop", usage_event, stats))),
+            ):
+                yield _ChatTurnFrame(
+                    events, f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                )
+            yield _ChatTurnFrame((), "data: [DONE]\n\n")
 
-        return StreamingResponse(stream(), media_type="text/event-stream")
+        turn_stream = _GenerationTurnStream(GenerationTurn(replay=16), stream())
+        if return_turn:
+            return turn_stream
+        return _TurnStreamingResponse(turn_stream.chat_sse(), media_type="text/event-stream")
     return JSONResponse(
         {
             "id": response_id,
@@ -39537,6 +40120,11 @@ def _as_text_list(value: Any, *, field: str) -> list[str]:
 
 
 def create_app(state: ServerState) -> FastAPI:
+    response_registry = getattr(state, "response_registry", None)
+    if not isinstance(response_registry, ResponseRegistry):
+        response_registry = ResponseRegistry.from_env()
+        state.response_registry = response_registry
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         # Bind the running asyncio loop to the dashboard bus so generation
@@ -39577,6 +40165,7 @@ def create_app(state: ServerState) -> FastAPI:
                 await _aime_runner.stop_runs()
             except Exception:
                 pass
+            await asyncio.to_thread(response_registry.shutdown, 1.0)
             for task in bg_tasks:
                 task.cancel()
             thermal_pressure_sampler.stop()
@@ -39828,6 +40417,7 @@ def create_app(state: ServerState) -> FastAPI:
             },
             "generation_mode": state.args.generation_mode,
             "default_generation_mode": state.args.generation_mode,
+            "web": bool(getattr(state.args, "web", False)),
             "runtime_mode": runtime_mode,
             "parent_runtime_released_for_aime": bool(
                 getattr(state, "aime_parent_runtime_released", False)
@@ -39903,6 +40493,7 @@ def create_app(state: ServerState) -> FastAPI:
             # Where recent requests' time to first token went (p50/p90 per
             # span, retried requests, discarded attempt wall).
             "ttft_spans": request_spans.health_summary(),
+            "response_store": response_registry.stats(),
             "session_bank": (
                 state.sessions.bank.to_dict()
                 if hasattr(getattr(state, "sessions", None), "bank")
@@ -40168,7 +40759,9 @@ def create_app(state: ServerState) -> FastAPI:
 
     @app.get("/v1/mtplx/app/capabilities")
     def mtplx_app_capabilities() -> dict[str, Any]:
-        return _mtplx_app_capabilities()
+        payload = _mtplx_app_capabilities()
+        payload["features"]["web_search"] = bool(getattr(state.args, "web", False))
+        return payload
 
     @app.post("/v1/mtplx/thermal/fan_mode")
     @app.post("/mtplx/thermal/fan_mode")
@@ -40968,6 +41561,7 @@ def create_app(state: ServerState) -> FastAPI:
         return {
             "latest": state.last_metrics[-1] if state.last_metrics else None,
             "recent": state.last_metrics[-32:],
+            "response_store": response_registry.stats(),
             "tool_parse_counters": dict(
                 getattr(state, "tool_parse_counters", {}) or {}
             ),
@@ -41223,6 +41817,16 @@ def create_app(state: ServerState) -> FastAPI:
     async def chat_completions(
         raw_request: Request, request: ChatCompletionRequest
     ) -> Any:
+        return await _chat_completions_impl(raw_request, request, return_turn=False)
+
+    async def _chat_completions_impl(
+        raw_request: Request,
+        request: ChatCompletionRequest,
+        *,
+        return_turn: bool,
+        bind_cancel: Callable[[Callable[[], Any]], Any] | None = None,
+        hosted_round: bool = False,
+    ) -> Any:
         _handler_start_s = time.perf_counter()
         request_received_monotonic_s = _handler_start_s
         # The server-side TTFT starts at HTTP arrival (body read and parse
@@ -41232,6 +41836,14 @@ def create_app(state: ServerState) -> FastAPI:
             request_received_monotonic_s = _arrival_s
         if not request.messages:
             raise HTTPException(status_code=400, detail="messages must not be empty")
+        if getattr(state.args, "web", False) and not hosted_round:
+            return await _run_hosted_web_chat_completions(
+                _chat_completions_impl,
+                raw_request,
+                request,
+                return_turn=return_turn,
+                bind_cancel=bind_cancel,
+            )
         first_token_logprobs_top_k = _chat_first_token_logprobs_top_k(request)
         if first_token_logprobs_top_k is not None:
             _reject_unservable_first_token_logprobs(
@@ -41295,6 +41907,7 @@ def create_app(state: ServerState) -> FastAPI:
                 response_id=response_id,
                 created=created,
                 request_max_tokens=request_max_tokens,
+                return_turn=return_turn,
             )
         cache_bypass = headers.get("x-mtplx-cache-mode", "").lower() in {
             "bypass",
@@ -42556,7 +43169,7 @@ def create_app(state: ServerState) -> FastAPI:
         ttft_clock.mark("prologue")
         if request.stream:
 
-            async def event_stream():
+            async def event_stream() -> AsyncIterator[_ChatTurnFrame]:
                 stream_started_s = time.perf_counter()
                 last_sse_sent_s = stream_started_s
                 first_delta_marked = False
@@ -42579,10 +43192,13 @@ def create_app(state: ServerState) -> FastAPI:
                 owner_stall_probe = _OwnerStallProbe(deadline_s=STREAM_STALL_DEADLINE_S)
                 sse_keepalive_interval_s = _sse_keepalive_interval_s()
 
-                def mark_sse_sent(chunk: str) -> str:
+                def mark_sse_sent(chunk: _ChatTurnFrame | str) -> _ChatTurnFrame:
+                    if isinstance(chunk, str):
+                        events = (TurnKeepAlive(),) if chunk == SSE_KEEPALIVE_COMMENT else ()
+                        chunk = _ChatTurnFrame(events, chunk)
                     nonlocal last_sse_sent_s, first_delta_marked
                     last_sse_sent_s = time.perf_counter()
-                    channel = _sse_delta_channel(chunk)
+                    channel = _sse_delta_channel(chunk.wire)
                     if channel is not None:
                         visibility.saw(channel, last_sse_sent_s)
                     if not first_delta_marked and channel is not None:
@@ -42595,7 +43211,7 @@ def create_app(state: ServerState) -> FastAPI:
                     if _STREAM_CENSUS_DIR is not None:
                         _stream_census_record(
                             response_id,
-                            chunk,
+                            chunk.wire,
                             queue_age_ms=(
                                 (last_sse_sent_s - latest_token_enqueue_s) * 1000
                                 if latest_token_enqueue_s is not None
@@ -42617,11 +43233,18 @@ def create_app(state: ServerState) -> FastAPI:
                         }
                     ],
                 }
-                yield mark_sse_sent(f"data: {json.dumps(first)}\n\n")
+                yield mark_sse_sent(
+                    _ChatTurnFrame(
+                        (TurnStarted(response_id, model, created),),
+                        f"data: {json.dumps(first)}\n\n",
+                    )
+                )
 
                 stream_loop = asyncio.get_running_loop()
                 queue = _LoopFedStreamQueue(stream_loop)
                 cancel_event = _AttributedCancelEvent()
+                if bind_cancel is not None:
+                    bind_cancel(lambda: cancel_event.set_origin("responses_cancel"))
                 # Register this request in the dashboard's in-flight registry
                 # so external cancel (`POST /v1/mtplx/cancel/{id}`) can flip
                 # the same per-request cancel_event the worker already checks.
@@ -43949,17 +44572,29 @@ def create_app(state: ServerState) -> FastAPI:
                 )
                 _delta_envelope_suffix = ', "finish_reason": null}]}\n\n'
 
-                def delta_payload_chunk(delta: dict[str, Any]) -> str:
-                    return (
-                        _delta_envelope_prefix
-                        + json.dumps(delta)
-                        + _delta_envelope_suffix
+                def delta_payload_chunk(delta: dict[str, Any]) -> _ChatTurnFrame:
+                    events: list[TurnEvent] = []
+                    reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+                    if reasoning:
+                        events.append(ReasoningDelta(str(reasoning)))
+                    if delta.get("content"):
+                        events.append(TextDelta(str(delta["content"])))
+                    for tool in delta.get("tool_calls") or ():
+                        function = tool.get("function") or {}
+                        events.append(
+                            ToolCallDelta(
+                                index=int(tool.get("index") or 0),
+                                call_id=tool.get("id"),
+                                name=function.get("name"),
+                                arguments_delta=str(function.get("arguments") or ""),
+                            )
+                        )
+                    return _ChatTurnFrame(
+                        tuple(events),
+                        _delta_envelope_prefix + json.dumps(delta) + _delta_envelope_suffix,
                     )
 
-                def delta_chunk(field: str, text: str) -> str:
-                    return delta_payload_chunk({field: text})
-
-                def progress_chunk(progress: dict[str, Any]) -> str:
+                def progress_chunk(progress: dict[str, Any]) -> _ChatTurnFrame:
                     payload = {
                         "id": response_id,
                         "object": "chat.completion.chunk",
@@ -43974,9 +44609,14 @@ def create_app(state: ServerState) -> FastAPI:
                         ],
                         "mtplx_progress": _json_safe(progress),
                     }
-                    return f"data: {json.dumps(payload)}\n\n"
+                    return _ChatTurnFrame(
+                        (TurnHeartbeat(payload["mtplx_progress"]),),
+                        f"data: {json.dumps(payload)}\n\n",
+                    )
 
-                def error_chunk(exc: BaseException) -> str:
+                def error_chunk(
+                    exc: BaseException, *, cancelled: bool = False
+                ) -> _ChatTurnFrame:
                     if _is_allocation_failure(exc):
                         # Shed caches + honest 507 instead of an anonymous
                         # RuntimeError 500; the daemon stays up (#348).
@@ -44023,7 +44663,17 @@ def create_app(state: ServerState) -> FastAPI:
                             detail=error_detail_payload,
                         ),
                     }
-                    return f"data: {json.dumps(payload)}\n\n"
+                    event: TurnEvent
+                    if cancelled:
+                        event = TurnCancelled(reason=message)
+                    else:
+                        event = TurnFailed(
+                            error=message,
+                            code=error_code,
+                            status_code=status_code,
+                            detail=error_detail_payload,
+                        )
+                    return _ChatTurnFrame((event,), f"data: {json.dumps(payload)}\n\n")
 
                 def maybe_log_stream_silence(now_s: float) -> None:
                     nonlocal next_silence_warn_s
@@ -44087,8 +44737,8 @@ def create_app(state: ServerState) -> FastAPI:
                     next_silence_warn_s = now_s + STREAM_SILENCE_WARN_INTERVAL_S
 
                 generated: dict[str, Any] | None = None
-                history_reasoning_chunks: list[str] = []
-                history_content_chunks: list[str] = []
+                history_reasoning_chunks: list[_ChatTurnFrame] = []
+                history_content_chunks: list[_ChatTurnFrame] = []
                 streamed_token_ids: list[int] = []
                 # One timestamp per streamed token (batch-mates share one),
                 # mirroring the completed-path census shape — so a CANCELLED
@@ -44153,7 +44803,7 @@ def create_app(state: ServerState) -> FastAPI:
                     use_orphan_guard: bool = True,
                     use_tool_translator: bool = True,
                     monitor_stop: bool = True,
-                ) -> list[str]:
+                ) -> list[_ChatTurnFrame]:
                     nonlocal streamed_assistant_tool_calls
                     nonlocal streamed_tool_deltas_emitted
                     nonlocal early_tool_cancel_used
@@ -44185,7 +44835,7 @@ def create_app(state: ServerState) -> FastAPI:
                     ):
                         if early_tool_cancel_used and streamed_assistant_tool_calls:
                             return []
-                        chunks: list[str] = []
+                        chunks: list[_ChatTurnFrame] = []
                         for delta in content_tool_translator.feed(field, text):
                             if not delta:
                                 continue
@@ -44282,11 +44932,11 @@ def create_app(state: ServerState) -> FastAPI:
                     remember_stream_delta(delta)
                     return [delta_payload_chunk(delta)]
 
-                def finish_orphan_stream_guards() -> list[str]:
+                def finish_orphan_stream_guards() -> list[_ChatTurnFrame]:
                     nonlocal stream_orphan_tool_markup_suppressed
                     if not orphan_stream_guard_enabled:
                         return []
-                    chunks: list[str] = []
+                    chunks: list[_ChatTurnFrame] = []
                     for field, guard in (
                         ("reasoning_content", orphan_reasoning_stream_guard),
                         ("content", orphan_content_stream_guard),
@@ -44326,11 +44976,11 @@ def create_app(state: ServerState) -> FastAPI:
                     text: str,
                     *,
                     force: bool = False,
-                ) -> list[str]:
+                ) -> list[_ChatTurnFrame]:
                     nonlocal read_only_force_answer_stream_buffer
                     nonlocal read_only_force_answer_stream_started
                     nonlocal read_only_force_answer_stream_marker_stripped_chars
-                    chunks: list[str] = []
+                    chunks: list[_ChatTurnFrame] = []
                     emit_text = ""
                     if read_only_force_answer_stream_started:
                         emit_text = text
@@ -44374,14 +45024,14 @@ def create_app(state: ServerState) -> FastAPI:
                         )
                     return chunks
 
-                def emit_read_only_force_answer_visible_text(text: str) -> list[str]:
+                def emit_read_only_force_answer_visible_text(text: str) -> list[_ChatTurnFrame]:
                     nonlocal read_only_force_answer_stream_buffer
                     nonlocal read_only_force_answer_stream_started
                     if not text:
                         return []
                     read_only_force_answer_stream_buffer = ""
                     read_only_force_answer_stream_started = True
-                    chunks: list[str] = []
+                    chunks: list[_ChatTurnFrame] = []
                     for part in read_only_force_answer_text_slices(text):
                         chunks.extend(
                             stream_content_delta_chunks(
@@ -44396,10 +45046,10 @@ def create_app(state: ServerState) -> FastAPI:
                 def finish_translated_stream_chunks(
                     *,
                     defer_content_resolution: bool = False,
-                ) -> list[str]:
+                ) -> list[_ChatTurnFrame]:
                     nonlocal streamed_assistant_tool_calls
                     nonlocal streamed_tool_deltas_emitted
-                    chunks: list[str] = []
+                    chunks: list[_ChatTurnFrame] = []
                     if early_tool_cancel_used and streamed_assistant_tool_calls:
                         return chunks
                     if content_tool_translator is not None:
@@ -44505,6 +45155,9 @@ def create_app(state: ServerState) -> FastAPI:
                                 # the terminal finish_reason="stop" chunk.
                                 if await raw_request.is_disconnected():
                                     stream_cancelled_by_client = True
+                                    yield _ChatTurnFrame(
+                                        (TurnCancelled("client_disconnected"),), ""
+                                    )
                                     return
                                 continue
                             client_disconnected_now = (
@@ -44551,7 +45204,11 @@ def create_app(state: ServerState) -> FastAPI:
                                         if client_disconnected_now
                                         else "stream_cancelled"
                                     )
-                                if not client_disconnected_now:
+                                if client_disconnected_now:
+                                    yield _ChatTurnFrame(
+                                        (TurnCancelled("client_disconnected"),), ""
+                                    )
+                                else:
                                     yield mark_sse_sent(
                                         error_chunk(
                                             RuntimeError(
@@ -44560,7 +45217,8 @@ def create_app(state: ServerState) -> FastAPI:
                                                 "after "
                                                 f"{streamed_progress_tokens} "
                                                 "streamed tokens"
-                                            )
+                                            ),
+                                            cancelled=True,
                                         )
                                     )
                                     yield mark_sse_sent("data: [DONE]\n\n")
@@ -45696,6 +46354,9 @@ def create_app(state: ServerState) -> FastAPI:
                                 break
                             if await raw_request.is_disconnected():
                                 stream_cancelled_by_client = True
+                                yield _ChatTurnFrame(
+                                    (TurnCancelled("client_disconnected"),), ""
+                                )
                             else:
                                 # Explicit cancel acknowledged by the worker
                                 # with the transport still up: end the stream
@@ -45708,7 +46369,8 @@ def create_app(state: ServerState) -> FastAPI:
                                             f"{_cancel_via_label(cancel_event)} after "
                                             f"{streamed_progress_tokens} "
                                             "streamed tokens"
-                                        )
+                                        ),
+                                        cancelled=True,
                                     )
                                 )
                                 yield mark_sse_sent("data: [DONE]\n\n")
@@ -45885,10 +46547,36 @@ def create_app(state: ServerState) -> FastAPI:
                     "mtplx_stats": _public_mtplx_stats(generated),
                     "timings": _build_timings(generated),
                 }
-                yield mark_sse_sent(f"data: {json.dumps(done)}\n\n")
+                usage = UsageUpdate(
+                    prompt_tokens=int(done["usage"]["prompt_tokens"]),
+                    completion_tokens=int(done["usage"]["completion_tokens"]),
+                    cached_prompt_tokens=done["usage"].get("prompt_tokens_details", {}).get(
+                        "cached_tokens"
+                    ),
+                    reasoning_tokens=done["usage"].get("completion_tokens_details", {}).get(
+                        "reasoning_tokens"
+                    ),
+                )
+                yield mark_sse_sent(
+                    _ChatTurnFrame(
+                        (
+                            usage,
+                            TurnCompleted(
+                                finish_reason=finish_reason,
+                                usage=usage,
+                                mtplx_stats=done["mtplx_stats"],
+                                timings=done["timings"],
+                            ),
+                        ),
+                        f"data: {json.dumps(done)}\n\n",
+                    )
+                )
                 yield mark_sse_sent("data: [DONE]\n\n")
 
-            return StreamingResponse(event_stream(), media_type="text/event-stream")
+            turn_stream = _GenerationTurnStream(GenerationTurn(replay=16), event_stream())
+            if return_turn:
+                return turn_stream
+            return _TurnStreamingResponse(turn_stream.chat_sse(), media_type="text/event-stream")
 
         def run_nonstream_generation() -> dict[str, Any]:
             return run_generation_for_response()
@@ -45903,6 +46591,8 @@ def create_app(state: ServerState) -> FastAPI:
             prompt_tokens=len(prompt_ids),
         )
         state.dashboard.in_flight.register(nonstream_handle)
+        if bind_cancel is not None:
+            bind_cancel(nonstream_cancel_event.set)
         _flight(state).begin(
             response_id,
             session_id=session_id,
@@ -46261,67 +46951,208 @@ def create_app(state: ServerState) -> FastAPI:
         )
 
     @app.post("/v1/responses")
-    async def responses(
-        raw_request: Request, request: responses_api.ResponsesRequest
-    ) -> Any:
-        """Translate the local, stateless client-tool Responses subset.
-
-        The chat endpoint remains the sole owner of prompt rendering, sampling,
-        tool parsing, session/cache policy, and cancellation.  This adapter is
-        intentionally not a second inference path.
-
-        Server-hosted tools are rejected because accepting them would tell
-        Codex a tool can run when this local daemon cannot execute it.
-        """
+    async def responses(raw_request: Request, request: ResponsesRequest) -> Any:
+        """Render one existing Chat turn with bounded local Responses state."""
 
         try:
-            conversion = responses_api.translate_request(request)
-        except responses_api.ResponsesProtocolError as exc:
-            raise HTTPException(
-                status_code=400, detail=f"Responses API: {exc}"
-            ) from exc
-        chat_data = dict(conversion.chat)
-        chat_messages = chat_data.pop("messages")
-        chat_request = ChatCompletionRequest(
-            messages=[ChatMessage.model_validate(message) for message in chat_messages],
-            **chat_data,
+            parent_messages = (
+                response_registry.parent_messages(request.previous_response_id)
+                if request.previous_response_id is not None
+                else []
+            )
+            conversion = translate_responses_request(
+                request, previous_messages=parent_messages
+            )
+            materialized_messages = conversion.materialized_messages
+            chat_request = ChatCompletionRequest.model_validate(conversion.chat)
+        except ResponsesProtocolError as exc:
+            return JSONResponse(exc.payload(), status_code=400)
+        except ResponseStoreError as exc:
+            return JSONResponse(exc.payload(), status_code=exc.status_code)
+
+        headers = dict(raw_request.headers)
+        response_hint = _response_id_from_client_hint(
+            prefix="resp",
+            headers=headers,
+            metadata=_request_metadata(chat_request),
         )
-        response_id = "resp_" + uuid.uuid4().hex
-        chat_response = await chat_completions(raw_request, chat_request)
-        if not isinstance(chat_response, (JSONResponse, StreamingResponse)):
-            return chat_response
-        if chat_response.status_code >= 400:
-            return chat_response
-        if request.stream:
-            if not isinstance(chat_response, StreamingResponse):
-                return chat_response
-            return StreamingResponse(
-                responses_api.stream_from_chat_sse(
-                    chat_response.body_iterator,
-                    response_id=response_id,
-                    model=state.model_id,
-                    response_fields=conversion.response_fields,
-                    custom_tool_names=conversion.custom_tool_names,
-                    namespace_functions=conversion.namespace_functions,
+        response_id = response_registry.allocate_id(
+            response_hint if request.store is not True else None
+        )
+        created_at = int(time.time())
+
+        try:
+            response_registry.begin(
+                response_id,
+                store=request.store is True,
+                materialized_messages=materialized_messages,
+            )
+        except ResponseStoreError as exc:
+            return JSONResponse(exc.payload(), status_code=exc.status_code)
+
+        def commit_terminal(envelope: dict[str, Any]) -> None:
+            response_registry.commit(
+                response_id,
+                envelope,
+                materialized_messages=[
+                    *materialized_messages,
+                    *response_output_to_chat_messages(
+                        envelope.get("output") or [], conversion=conversion
+                    ),
+                ],
+            )
+
+        def commit_bridge_failure(response: Any) -> dict[str, Any]:
+            message = "response generation failed"
+            code = "generation_error"
+            cancelled = False
+            if isinstance(response, HTTPException):
+                message = _http_exception_message(response)
+                if response.status_code == 507:
+                    code = "insufficient_memory"
+            elif isinstance(response, BaseException):
+                message = str(response) or type(response).__name__
+            elif isinstance(response, JSONResponse):
+                try:
+                    payload = json.loads(response.body)
+                    error = payload.get("error") or payload.get("detail")
+                    if isinstance(error, dict):
+                        code = str(error.get("code") or code)
+                        cancelled = code == "request_cancelled"
+                    message = (
+                        str(error.get("message") or error)
+                        if isinstance(error, dict)
+                        else str(error or message)
+                    )
+                except Exception:
+                    pass
+            envelope = response_failure_envelope(
+                request=request,
+                response_id=response_id,
+                model=state.model_id,
+                created_at=created_at,
+                message=message,
+                code=code,
+            )
+            if cancelled:
+                envelope["status"] = "cancelled"
+            commit_terminal(envelope)
+            return envelope
+
+        try:
+            chat_response = await _chat_completions_impl(
+                raw_request,
+                chat_request,
+                return_turn=bool(request.stream),
+                bind_cancel=lambda cancel: response_registry.bind_cancel(
+                    response_id, cancel
                 ),
+            )
+        except BaseException as exc:
+            commit_bridge_failure(exc)
+            raise
+
+        if request.stream:
+            if not _is_turn_stream(chat_response):
+                commit_bridge_failure(chat_response)
+                return chat_response
+
+            async def response_events() -> AsyncIterator[str]:
+                try:
+                    async with aclosing(chat_response.events()) as events:
+                        renderer = responses_stream_from_turn_events(
+                            events,
+                            request=request,
+                            response_id=response_id,
+                            model=state.model_id,
+                            created_at=created_at,
+                            on_terminal=commit_terminal,
+                            conversion=conversion,
+                        )
+                        async with aclosing(renderer) as frames:
+                            async for frame in frames:
+                                yield frame
+                finally:
+                    if response_registry.is_in_flight(response_id):
+                        envelope = response_failure_envelope(
+                            request=request,
+                            response_id=response_id,
+                            model=state.model_id,
+                            created_at=created_at,
+                            message="response renderer disconnected",
+                            code="request_cancelled",
+                        )
+                        envelope["status"] = "cancelled"
+                        commit_terminal(envelope)
+
+            return _TurnStreamingResponse(
+                response_events(),
                 media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "X-Accel-Buffering": "no",
+                },
             )
         if not isinstance(chat_response, JSONResponse):
+            commit_bridge_failure(chat_response)
             return chat_response
+        if chat_response.status_code >= 400:
+            terminal = commit_bridge_failure(chat_response)
+            return JSONResponse(
+                terminal,
+                status_code=chat_response.status_code,
+            )
         try:
             chat_payload = json.loads(chat_response.body)
         except Exception as exc:
+            commit_bridge_failure(exc)
             raise HTTPException(
-                status_code=500, detail=f"failed to translate chat response: {exc}"
+                status_code=500, detail=f"failed to translate response: {exc}"
             ) from exc
-        payload = responses_api.payload_from_chat(
+        envelope = response_from_chat_completion(
             chat_payload,
+            request=request,
             response_id=response_id,
-            response_fields=conversion.response_fields,
-            custom_tool_names=conversion.custom_tool_names,
-            namespace_functions=conversion.namespace_functions,
+            created_at=created_at,
+            conversion=conversion,
         )
-        return JSONResponse(payload, status_code=chat_response.status_code)
+        commit_terminal(envelope)
+        return JSONResponse(envelope, status_code=chat_response.status_code)
+
+    @app.get("/v1/responses/{response_id}")
+    async def get_response(response_id: str) -> JSONResponse:
+        try:
+            return JSONResponse(response_registry.get(response_id))
+        except ResponseStoreError as exc:
+            return JSONResponse(exc.payload(), status_code=exc.status_code)
+
+    @app.delete("/v1/responses/{response_id}")
+    async def delete_response(response_id: str) -> JSONResponse:
+        try:
+            return JSONResponse(response_registry.delete(response_id))
+        except ResponseStoreError as exc:
+            return JSONResponse(exc.payload(), status_code=exc.status_code)
+
+    @app.post("/v1/responses/{response_id}/cancel")
+    async def cancel_response(response_id: str) -> JSONResponse:
+        try:
+            inflight = response_registry.request_cancel(response_id)
+        except ResponseStoreError as exc:
+            return JSONResponse(exc.payload(), status_code=exc.status_code)
+        terminal = await asyncio.to_thread(
+            response_registry.wait_terminal, inflight, 2.0
+        )
+        if terminal is None:
+            return JSONResponse(
+                {
+                    "id": response_id,
+                    "object": "response",
+                    "status": "in_progress",
+                    "cancellation_requested": True,
+                },
+                status_code=202,
+            )
+        return JSONResponse(terminal)
 
     @app.post("/v1/messages")
     async def anthropic_messages(
@@ -46335,17 +47166,15 @@ def create_app(state: ServerState) -> FastAPI:
             defer_tools=_served_template_lists_tools_as_json_lines(state),
         )
         chat_request.stream = bool(request.stream)
-        response = await chat_completions(raw_request, chat_request)
         if request.stream:
-            if not isinstance(response, StreamingResponse):
+            response = await _chat_completions_impl(raw_request, chat_request, return_turn=True)
+            if not _is_turn_stream(response):
                 return response
-            return StreamingResponse(
-                _anthropic_stream_from_openai_sse(
-                    response.body_iterator,
-                    model=state.model_id,
-                ),
+            return _TurnStreamingResponse(
+                _anthropic_stream_from_turn_events(response.events(), model=state.model_id),
                 media_type="text/event-stream",
             )
+        response = await chat_completions(raw_request, chat_request)
         if not isinstance(response, JSONResponse):
             return response
         try:
@@ -48130,6 +48959,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=3,
         help="Retry empty unseeded generations this many times with fresh seeds.",
     )
+    add_web_argument(parser)
     parser.add_argument(
         "--no-stats-footer",
         action="store_false",
@@ -48673,6 +49503,8 @@ def main(argv: list[str] | None = None) -> None:
         _startup_line("Chat UI: " + chat_url)
         _startup_line("OpenAI API Base URL: " + _startup_openai_base_url(args))
     _startup_line("Model: " + str(args.model_id))
+    if args.web:
+        _startup_line("Hosted web tools: enabled")
     _startup_line(
         "Reasoning history: "
         + {

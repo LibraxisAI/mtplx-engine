@@ -26,7 +26,7 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 import mtplx.server.openai as srv
-import mtplx.server.responses as responses_api
+from mtplx.server.protocols import responses as responses_api
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_server_openai import CaptureTokenizer, _fake_state  # noqa: E402
@@ -494,13 +494,11 @@ class TestMidStreamLoggingAndTelemetry:
             resp_bad = "".join(
                 asyncio.run(
                     collect(
-                        responses_api.stream_from_chat_sse(
+                        responses_api.responses_stream_from_chat_sse(
                             bad_json_iter(),
                             response_id="resp_1",
                             model="m",
-                            response_fields={},
-                            custom_tool_names=set(),
-                            namespace_functions={},
+                            request=responses_api.ResponsesRequest(input="hi", stream=True),
                         )
                     )
                 )
@@ -508,13 +506,11 @@ class TestMidStreamLoggingAndTelemetry:
             resp_boom = "".join(
                 asyncio.run(
                     collect(
-                        responses_api.stream_from_chat_sse(
+                        responses_api.responses_stream_from_chat_sse(
                             exploding_iter(),
                             response_id="resp_2",
                             model="m",
-                            response_fields={},
-                            custom_tool_names=set(),
-                            namespace_functions={},
+                            request=responses_api.ResponsesRequest(input="hi", stream=True),
                         )
                     )
                 )

@@ -28,6 +28,14 @@ or returning a server 500.
 the first generated token only; it requires `max_tokens: 1` and no streaming
 (see First-token logprobs below).
 
+`mtplx serve --web` and `mtplx quickstart --web` enable server-hosted
+`web_search` and `fetch_url`. The server can add them to requests that omit
+tools and can execute a request's tool list when it contains only these hosted
+functions. Clients with other tools retain control of the tool calls. Search
+queries go to DuckDuckGo and Brave without API keys. Fetch uses direct public
+HTTP(S), checks every redirect, limits the download to 2 MiB, and caps extracted
+page text at 4,000 characters.
+
 ## `POST /v1/completions`
 
 Legacy OpenAI completions.
@@ -55,11 +63,11 @@ rather than answered without logprobs.
 
 ## `POST /v1/responses`
 
-Codex Responses compatibility with hosted tools disabled, through the same
-chat inference path. The adapter is stateless and text-only, supports
-structured text input, instructions, streaming lifecycle events, JSON-schema
-text formats, client-executed function/custom tools, and namespace-grouped
-function tools.
+The native Responses adapter uses the same generation path as Chat Completions.
+It accepts text and URL or data-URL image inputs, instructions, client-executed
+function and custom tools and their outputs, namespace-grouped tools, JSON
+object and JSON-schema text formats, and JSON or SSE responses. Text preambles
+and tool calls can share a turn in both output formats.
 Namespace tools are flattened only for local chat rendering; returned
 `function_call` items restore the official original `name` plus `namespace`.
 OpenAI Python 2.52's explicit function `tool_choice` selector has only `type`
@@ -68,14 +76,19 @@ use `auto` or `required` when namespace tools are present. MTPLX rejects an
 ambiguous nested-function selector instead of silently selecting the wrong
 tool.
 
-MTPLX does not execute hosted Responses tools. Requests containing
-`web_search`, `tool_search`, MCP, code-interpreter, or similar hosted tool types
-return `400` naming the unavailable type. `previous_response_id`, background
-jobs, and server-side Response storage are also outside this stateless route;
-send the full conversation and matching tool calls/outputs in `input`.
-Codex 0.146 sends `web_search` in its default Responses request, so that default
-is intentionally rejected unless hosted tools are disabled or removed from the
-client request.
+Send `store: true` to retain the response and its conversation lineage in a
+bounded, process-local registry. A subsequent request can continue that turn
+with `previous_response_id`. Use `GET /v1/responses/{id}` to retrieve a stored
+response, `DELETE /v1/responses/{id}` to delete it, and
+`POST /v1/responses/{id}/cancel` to cancel an active stored response. The registry
+loses state on eviction, expiry, or server restart. Clients can also send their
+full conversation and matching tool calls and outputs in `input`.
+
+Hosted Responses tool declarations such as `web_search`, `tool_search`, MCP,
+and code interpreter return `400` naming the unavailable type. Background jobs
+and file IDs also return a parameter error. Use the Codex settings below to
+disable its default hosted tool declarations. The server's `--web` option
+uses the local chat tool loop and leaves the Responses tool vocabulary intact.
 
 Running Codex against MTPLX (measured with Codex 0.144.1 on 2026-09-06): Codex
 also sends a hosted `image_generation` tool by default, and with Codex apps
@@ -108,11 +121,18 @@ observability records the requested and effective values plus whether the
 request was downgraded. The Responses payload echoes the client's requested
 reasoning configuration.
 
+The Responses route accepts `reasoning.effort` values `low`, `medium`, `high`,
+and `xhigh`. `none`, `off`, `disable`, and `disabled` disable thinking on this
+route. An invalid effort returns HTTP `400` before streaming starts. The
+adapter accepts `reasoning.summary` and `reasoning_summary_delivery` for
+client compatibility. It does not generate a separate reasoning summary.
+
 ## Reasoning effort
 
 Thinking depth is a request-level setting with a server-level default.
 
-- Per request: `reasoning_effort` in the chat completions body (`"reasoning_effort": "high"`), `reasoning.effort` on the Responses API, or `output_config.effort` on `/v1/messages` (which Claude Code sends on every request). Accepted values are `low`, `medium`, `high` and `xhigh`. OpenAI's `minimal` and `none` (and `off`, `disable`, `disabled`) are accepted and map to `low`; they do not switch thinking off. On `/v1/messages`, Anthropic's `high`, which Claude Code sends unless you pick another level with `/effort`, keeps the server default (medium on the Qwen 3.8 dense models, xhigh on Flash-Next); `max` maps to `xhigh`, `none` maps to `low`, a value MTPLX does not recognise is ignored so the server default applies, and an explicit `reasoning_effort` field in the same request wins.
+- Per Chat Completions request, set `reasoning_effort` to `low`, `medium`, `high`, or `xhigh`. The chat route maps `minimal`, `none`, `off`, `disable`, and `disabled` to `low`. The Responses route has its own normalization described above.
+- On `/v1/messages`, Anthropic's `output_config.effort: "high"` keeps the server default (medium on the Qwen 3.8 dense models, xhigh on Flash-Next). `max` maps to `xhigh`, `none` maps to `low`, and unknown values use the server default. An explicit `reasoning_effort` field in the same request wins.
 - Server default: `mtplx start --reasoning-effort high` (or `mtplx serve`) applies to every request that carries no value. `auto` (the default) uses the loaded model family's own default.
 - App: the effort picker in the chat settings lists the levels the loaded model supports.
 

@@ -24,6 +24,33 @@ def test_server_parser_default_model_is_public_hf_default():
     assert args.model == DEFAULT_HF_MODEL_ID
 
 
+def test_server_parser_keeps_explicit_hf_model_for_the_upstream_loader(
+    monkeypatch, tmp_path
+):
+    from mtplx.hf_loader import resolve_model_path
+
+    cache = tmp_path / "hub"
+    snapshot_root = cache / "models--example--responses-model"
+    (snapshot_root / "refs").mkdir(parents=True)
+    revision = "a" * 40
+    (snapshot_root / "refs" / "main").write_text(revision)
+    model = snapshot_root / "snapshots" / revision
+    model.mkdir(parents=True)
+    (model / "config.json").write_text('{"model_type": "llama"}')
+    (model / "model.safetensors").write_bytes(b"fixture")
+    monkeypatch.setenv("HF_HUB_CACHE", str(cache))
+
+    args = parse_args(["--warmup-tokens", "0", "--model", "example/responses-model"])
+
+    assert args.model == "example/responses-model"
+    assert resolve_model_path(args.model, cache_dir=tmp_path / "mtplx") == model
+
+
+def test_server_parser_web_tools_are_explicitly_opt_in():
+    assert not parse_args(["--warmup-tokens", "0"]).web
+    assert parse_args(["--warmup-tokens", "0", "--web"]).web
+
+
 def test_server_parser_accepts_native_app_launch_id():
     args = parse_args(["--warmup-tokens", "0", "--app-launch-id", "native-123"])
 

@@ -12,7 +12,7 @@ from __future__ import annotations
 import pytest
 
 from mtplx.server import openai
-from mtplx.server import responses as R
+from mtplx.server.protocols import responses as R
 
 
 def _translate(body):

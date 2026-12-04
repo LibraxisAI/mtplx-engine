@@ -242,7 +242,7 @@ def _stop_mid_stream(monkeypatch, client, engine: _Engine) -> None:
     with monkeypatch.context() as patch:
         patch.setattr(
             openai,
-            "StreamingResponse",
+            "_TurnStreamingResponse",
             lambda content, **_kwargs: captured.update(generator=content)
             or Response("captured"),
         )

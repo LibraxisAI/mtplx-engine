@@ -1,72 +1,42 @@
-"""Stateless OpenAI Responses API translation for the MTPLX chat runtime.
-
-This module deliberately knows nothing about ``openai.py``'s request models or
-inference implementation.  It converts Responses requests into protocol-neutral
-chat data and translates chat payloads/SSE back to Responses objects.  The
-server injects those data into its existing chat-completions path.
-
-Supported tools are client-executed top-level function/custom tools and
-function tools grouped in a namespace.  Hosted tools (including web search and
-tool search) are rejected because MTPLX cannot execute them.
-"""
+"""Translate Responses inputs to the shared MTPLX generation request."""
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import binascii
 import hashlib
 import json
-import logging
 import re
-import time
-import uuid
-from contextlib import suppress
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Mapping
+from typing import Any
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict
+from mtplx.reasoning_effort import normalize_reasoning_effort
+
+from .schema import ResponsesRequest
 
 
-class ResponsesRequest(BaseModel):
-    """The deliberately bounded Responses request surface supported by MTPLX."""
-
-    model_config = ConfigDict(extra="allow")
-
-    model: str | None = None
-    input: Any = None
-    instructions: str | None = None
-    max_output_tokens: int | None = None
-    max_tokens: int | None = None
-    max_completion_tokens: int | None = None
-    temperature: float | None = None
-    top_p: float | None = None
-    top_k: int | None = None
-    presence_penalty: float | None = None
-    frequency_penalty: float | None = None
-    seed: int | None = None
-    stop: Any = None
-    stream: bool = False
-    tools: list[dict[str, Any]] | None = None
-    tool_choice: Any = None
-    parallel_tool_calls: bool | None = None
-    metadata: dict[str, Any] | None = None
-    user: str | None = None
-    include: list[str] | None = None
-    stream_options: dict[str, Any] | None = None
-    prompt_cache_key: str | None = None
-    client_metadata: dict[str, Any] | None = None
-    service_tier: str | None = None
-    reasoning: dict[str, Any] | None = None
-    text: dict[str, Any] | None = None
-    store: bool | None = None
-    background: bool | None = None
-    previous_response_id: str | None = None
-
-
+@dataclass(frozen=True)
 class ResponsesProtocolError(ValueError):
     """A caller-visible incompatibility with the supported local subset."""
+
+    message: str
+    param: str | None = None
+    code: str = "unsupported_parameter"
+
+    def __str__(self) -> str:
+        return self.message
+
+    def payload(self) -> dict[str, Any]:
+        return {
+            "error": {
+                "message": self.message,
+                "type": "invalid_request_error",
+                "param": self.param,
+                "code": self.code,
+            },
+        }
 
 
 @dataclass(frozen=True)
@@ -92,13 +62,13 @@ class ResponsesConversion:
     """Protocol-neutral chat request plus the reversible output contract."""
 
     chat: dict[str, Any]
-    response_fields: dict[str, Any]
+    materialized_messages: list[dict[str, Any]]
     custom_tool_names: set[str]
     namespace_functions: dict[str, NamespaceFunction]
 
 
-def unsupported(message: str) -> ResponsesProtocolError:
-    return ResponsesProtocolError(message)
+def unsupported(message: str, *, param: str | None = None) -> ResponsesProtocolError:
+    return ResponsesProtocolError(message, param=param)
 
 
 def _text(value: Any, *, field_name: str) -> str:
@@ -116,7 +86,8 @@ def _text(value: Any, *, field_name: str) -> str:
         if part_type not in {"input_text", "output_text", "text"}:
             raise unsupported(
                 f"{field_name}[{index}].type={part_type or '<missing>'!r} is not "
-                "supported; only text content is supported"
+                "supported; only text content is supported",
+                param=f"{field_name}[{index}]",
             )
         text = part.get("text")
         if not isinstance(text, str):
@@ -129,7 +100,7 @@ def _content_to_chat(value: Any, *, field_name: str) -> str | list[dict[str, Any
     """Preserve text-only bytes; translate structured images for the vision path.
 
     Fetching/decoding remains in the existing chat runtime, with its existing
-    limits and policy. File IDs cannot be resolved by this stateless bridge.
+    limits and policy. File IDs require a separate file service.
     """
     if not isinstance(value, list):
         return _text(value, field_name=field_name)
@@ -149,6 +120,8 @@ def _content_to_chat(value: Any, *, field_name: str) -> str | list[dict[str, Any
         part_type = str(part.get("type") or "").strip().lower()
         if part_type != "input_image":
             # Use the original strict text parser, including its errors.
+            if part_type in {"input_file", "file"}:
+                raise unsupported(f"{name} file inputs are not supported", param=name)
             text_run.append(_text([part], field_name=name))
             continue
         unknown = set(part) - {"type", "image_url", "detail", "file_id"}
@@ -156,7 +129,10 @@ def _content_to_chat(value: Any, *, field_name: str) -> str | list[dict[str, Any
             raise unsupported(f"{name} input_image has unsupported key(s): "
                               + ", ".join(sorted(unknown)))
         if part.get("file_id") is not None:
-            raise unsupported(f"{name}.file_id is not supported; use image_url")
+            raise unsupported(
+                f"{name}.file_id is not supported; use image_url",
+                param=f"{name}.file_id",
+            )
         url = part.get("image_url")
         if not isinstance(url, str) or not url or any(c.isspace() for c in url):
             raise unsupported(f"{name}.image_url must be a non-empty URL string without whitespace")
@@ -425,20 +401,74 @@ def _input_to_chat_messages(
     input_value: Any,
     *,
     namespace_flat_names: Mapping[tuple[str, str], str],
+    prior_call_ids: set[str],
 ) -> list[dict[str, Any]]:
+    if input_value is None or input_value == "" or input_value == []:
+        raise ResponsesProtocolError(
+            "input must not be empty",
+            param="input",
+            code="invalid_value",
+        )
     if isinstance(input_value, str):
         return [{"role": "user", "content": input_value}]
-    if not isinstance(input_value, list) or not input_value:
-        raise unsupported("input must be a non-empty text string or item list")
+    if not isinstance(input_value, list):
+        raise ResponsesProtocolError(
+            "input must be a non-empty text string or item list",
+            param="input",
+            code="invalid_type",
+        )
+
+    if all(
+        isinstance(item, Mapping)
+        and item.get("type") in ("input_text", "input_image", "text")
+        for item in input_value
+    ):
+        return [{"role": "user", "content": _content_to_chat(input_value, field_name="input")}]
 
     messages: list[dict[str, Any]] = []
-    seen_function_calls: set[str] = set()
+    seen_function_calls = prior_call_ids.copy()
+    pending_reasoning: list[str] = []
+
+    def attach_reasoning(assistant: dict[str, Any] | None = None) -> None:
+        if not pending_reasoning:
+            return
+        if assistant is None:
+            if messages and messages[-1]["role"] == "assistant":
+                assistant = messages[-1]
+            else:
+                assistant = {"role": "assistant", "content": ""}
+                messages.append(assistant)
+        assistant["reasoning_content"] = (
+            assistant.get("reasoning_content", "") + "".join(pending_reasoning)
+        )
+        pending_reasoning.clear()
+
     for index, item in enumerate(input_value):
         if not isinstance(item, Mapping):
             raise unsupported(f"input[{index}] must be an object")
         item_type = str(item.get("type") or "message").strip().lower()
         if item_type == "additional_tools":
             # Declared with the request's tools (see _additional_tools).
+            continue
+        if item_type == "reasoning":
+            # Clients can replay the reasoning item returned by this server
+            # with the text and calls of the same turn. Family policy still
+            # controls whether the model sees the resulting reasoning_content.
+            if item.get("encrypted_content") is not None:
+                param = f"input[{index}].encrypted_content"
+                raise unsupported(f"{param} is not supported", param=param)
+            content = item.get("content")
+            if content is None:
+                continue
+            param = f"input[{index}].content"
+            if not isinstance(content, list) or not all(
+                isinstance(part, Mapping)
+                and part.get("type") == "reasoning_text"
+                and isinstance(part.get("text"), str)
+                for part in content
+            ):
+                raise unsupported(f"{param} must contain reasoning_text parts", param=param)
+            pending_reasoning.extend(part["text"] for part in content if part["text"])
             continue
         if item_type in {"function_call", "custom_tool_call"}:
             call_id = str(item.get("call_id") or "").strip()
@@ -490,17 +520,19 @@ def _input_to_chat_messages(
                 messages.append(
                     {"role": "assistant", "content": "", "tool_calls": [tool_call]}
                 )
+            attach_reasoning(messages[-1])
             seen_function_calls.add(call_id)
             continue
         if item_type in {"function_call_output", "custom_tool_call_output"}:
+            attach_reasoning()
             call_id = str(item.get("call_id") or "").strip()
             if not call_id:
                 raise unsupported(f"input[{index}] {item_type} requires call_id")
             if call_id not in seen_function_calls:
                 raise unsupported(
                     "function_call_output continuation requires the matching "
-                    "function_call earlier in this request; previous responses "
-                    "are not stored"
+                    "function_call earlier in this request or in the stored lineage",
+                    param=f"input[{index}].call_id",
                 )
             messages.append(
                 {
@@ -519,14 +551,15 @@ def _input_to_chat_messages(
             role = "system"
         if role not in {"system", "user", "assistant"}:
             raise unsupported(f"input[{index}].role={role!r} is not supported")
-        messages.append(
-            {
-                "role": role,
-                "content": (_content_to_chat if role == "user" else _text)(
-                    item.get("content"), field_name=f"input[{index}].content"
-                ),
-            }
-        )
+        message = {
+            "role": role,
+            "content": (_content_to_chat if role == "user" else _text)(
+                item.get("content"), field_name=f"input[{index}].content"
+            ),
+        }
+        attach_reasoning(message if role == "assistant" else None)
+        messages.append(message)
+    attach_reasoning()
     if not messages:
         raise unsupported("input must contain at least one supported item")
     return messages
@@ -591,7 +624,8 @@ def _tool_choice_to_chat(tool_choice: Any, tools: ToolConversion) -> Any:
     choice_type = str(tool_choice.get("type") or "").strip().lower()
     if choice_type not in {"function", "custom"}:
         raise unsupported(
-            f"tool_choice.type={choice_type or '<missing>'!r} is not supported"
+            f"tool_choice.type={choice_type or '<missing>'!r} is not supported",
+            param="tool_choice.type",
         )
     name = str(tool_choice.get("name") or "").strip()
     if not name:
@@ -619,8 +653,8 @@ def _text_format_to_chat(text: Any) -> tuple[Any, str | None]:
     if unknown:
         raise unsupported("text has unsupported key(s): " + ", ".join(unknown))
     verbosity = text.get("verbosity")
-    if verbosity is not None and verbosity not in {"low", "medium", "high"}:
-        raise unsupported("text.verbosity must be low, medium, or high")
+    if verbosity is not None and verbosity not in ("low", "medium", "high"):
+        raise unsupported("text.verbosity must be low, medium, or high", param="text.verbosity")
     response_format = text.get("format")
     if response_format is None:
         return None, verbosity
@@ -637,7 +671,7 @@ def _text_format_to_chat(text: Any) -> tuple[Any, str | None]:
         )
     schema = response_format.get("schema")
     if not isinstance(schema, Mapping):
-        raise unsupported("text.format json_schema requires schema")
+        raise unsupported("text.format json_schema requires schema", param="text.format")
     wrapper: dict[str, Any] = {"schema": dict(schema)}
     for key in ("name", "description", "strict"):
         if key in response_format:
@@ -655,7 +689,8 @@ _SUMMARY_DELIVERY_KEY = "reasoning_summary_delivery"
 def _validate_summary_delivery(options: Mapping[str, Any], *, field_name: str) -> None:
     value = options.get(_SUMMARY_DELIVERY_KEY)
     if value is not None and not isinstance(value, str):
-        raise unsupported(f"{field_name}.{_SUMMARY_DELIVERY_KEY} must be a string")
+        param = f"{field_name}.{_SUMMARY_DELIVERY_KEY}"
+        raise unsupported(f"{param} must be a string", param=param)
 
 
 def _reasoning_to_chat(reasoning: Any) -> tuple[str | None, str | None]:
@@ -677,19 +712,28 @@ def _reasoning_to_chat(reasoning: Any) -> tuple[str | None, str | None]:
     for key in ("summary", "context"):
         value = reasoning.get(key)
         if value is not None and not isinstance(value, str):
-            raise unsupported(f"reasoning.{key} must be a string")
+            raise unsupported(f"reasoning.{key} must be a string", param=f"reasoning.{key}")
     raw_effort = reasoning.get("effort")
     if raw_effort is None:
         return None, None
-    requested = str(raw_effort).strip().lower()
-    if requested not in {"auto", "low", "medium", "high", "xhigh"}:
-        raise unsupported(
-            "reasoning.effort must be one of: auto, low, medium, high, xhigh"
-        )
+    requested = raw_effort.strip().lower() if isinstance(raw_effort, str) else ""
+    if requested in {"off", "none"}:
+        return None, requested
+    # Normalize at the protocol boundary, before the HTTP response opens.
+    try:
+        if not requested:
+            raise ValueError("reasoning effort must be a non-empty string")
+        effort = normalize_reasoning_effort(requested)
+    except ValueError as exc:
+        raise ResponsesProtocolError(
+            f"unsupported reasoning effort {raw_effort!r}",
+            param="reasoning.effort",
+            code="invalid_value",
+        ) from exc
     # RequestPolicy resolves this vocabulary against the loaded backend. Keep
     # only the client request here so observability cannot claim an effective
     # level before family policy has accepted, clamped, or rejected it.
-    return requested, requested
+    return effort, requested
 
 
 def _validate_stream_options(stream_options: Any) -> None:
@@ -745,7 +789,7 @@ def response_fields(request: ResponsesRequest) -> dict[str, Any]:
         "top_p": request.top_p,
         "background": False,
         "max_output_tokens": max_output_tokens,
-        "previous_response_id": None,
+        "previous_response_id": request.previous_response_id,
         "prompt_cache_key": request.prompt_cache_key,
         "reasoning": request.reasoning,
         "service_tier": request.service_tier,
@@ -754,18 +798,16 @@ def response_fields(request: ResponsesRequest) -> dict[str, Any]:
     }
 
 
-def translate_request(request: ResponsesRequest) -> ResponsesConversion:
+def translate_request(
+    request: ResponsesRequest,
+    *,
+    previous_messages: Sequence[dict[str, Any]] = (),
+) -> ResponsesConversion:
     extras = sorted((request.model_extra or {}).keys())
     if extras:
         raise unsupported("unsupported field(s): " + ", ".join(extras))
     if request.background:
-        raise unsupported("background=true is not supported")
-    if request.store not in {None, False}:
-        raise unsupported("store=true is not supported; MTPLX has no Responses storage")
-    if request.previous_response_id:
-        raise unsupported(
-            "previous_response_id is not supported; send the full conversation in input"
-        )
+        raise unsupported("background=true is not supported", param="background")
     unsupported_includes = sorted(
         set(request.include or []) - {"reasoning.encrypted_content"}
     )
@@ -804,19 +846,30 @@ def translate_request(request: ResponsesRequest) -> ResponsesConversion:
         if added_tools
         else request.tools
     )
-    messages = _input_to_chat_messages(
+    prior_call_ids = {
+        call["id"]
+        for message in previous_messages
+        for call in message.get("tool_calls") or []
+        if call.get("id")
+    }
+    current_messages = _input_to_chat_messages(
         request.input,
         namespace_flat_names=tool_conversion.namespace_flat_names,
+        prior_call_ids=prior_call_ids,
     )
+    materialized_messages = [*previous_messages, *current_messages]
+    messages = list(materialized_messages)
     if request.instructions is not None:
         if messages and messages[0]["role"] == "system":
-            messages[0]["content"] = (
-                f"{request.instructions}\n\n{messages[0].get('content') or ''}"
-            )
+            messages[0] = {
+                **messages[0],
+                "content": f"{request.instructions}\n\n{messages[0].get('content') or ''}",
+            }
         else:
             messages.insert(0, {"role": "system", "content": request.instructions})
     response_format, verbosity = _text_format_to_chat(request.text)
     reasoning_effort, reasoning_requested = _reasoning_to_chat(request.reasoning)
+    thinking_disabled = reasoning_requested in {"off", "none"}
     metadata = dict(request.metadata or {})
     for internal_key in (
         "responses_reasoning_effort_requested",
@@ -842,7 +895,7 @@ def translate_request(request: ResponsesRequest) -> ResponsesConversion:
         metadata["responses_reasoning_effort_requested"] = reasoning_requested
     if request.stream_options:
         metadata["responses_stream_options"] = dict(request.stream_options)
-    if any(
+    if thinking_disabled or any(
         value is not None
         for value in (
             request.temperature,
@@ -860,9 +913,15 @@ def translate_request(request: ResponsesRequest) -> ResponsesConversion:
     # from a false claim that Codex's namespace schema is unsupported.
     if tool_conversion.hosted_tool_types:
         joined = ", ".join(tool_conversion.hosted_tool_types)
+        first_hosted = next(
+            index
+            for index, tool in enumerate([*(request.tools or []), *added_tools])
+            if str(tool.get("type") or "").strip().lower() in tool_conversion.hosted_tool_types
+        )
         raise unsupported(
             f"hosted tool type(s) unavailable on local MTPLX: {joined}; "
-            "client-executed function and namespace tools are supported"
+            "client-executed function and namespace tools are supported",
+            param=f"tools[{first_hosted}].type",
         )
 
     chat = {
@@ -883,610 +942,67 @@ def translate_request(request: ResponsesRequest) -> ResponsesConversion:
         "response_format": response_format,
         "metadata": metadata or None,
         "user": request.user,
+        "enable_thinking": False if thinking_disabled else None,
         "reasoning_effort": reasoning_effort,
         "suppress_stats_footer": True,
     }
     return ResponsesConversion(
         chat=chat,
-        response_fields=response_fields(request),
+        materialized_messages=materialized_messages,
         custom_tool_names=tool_conversion.custom_tool_names,
         namespace_functions=tool_conversion.namespace_functions,
     )
 
 
-def _usage(chat_usage: Any) -> dict[str, Any]:
-    usage = chat_usage if isinstance(chat_usage, Mapping) else {}
-    input_tokens = int(usage.get("prompt_tokens") or 0)
-    output_tokens = int(usage.get("completion_tokens") or 0)
-    cached_tokens = int(
-        (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
-    )
-    completion_details = usage.get("completion_tokens_details")
-    completion_details = (
-        completion_details if isinstance(completion_details, Mapping) else {}
-    )
-    try:
-        reasoning_tokens = int(completion_details.get("reasoning_tokens") or 0)
-    except (TypeError, ValueError, OverflowError):
-        reasoning_tokens = 0
-    reasoning_tokens = max(0, min(reasoning_tokens, max(0, output_tokens)))
-    return {
-        "input_tokens": input_tokens,
-        "input_tokens_details": {
-            "cached_tokens": cached_tokens,
-            "cache_write_tokens": 0,
-        },
-        "output_tokens": output_tokens,
-        "output_tokens_details": {"reasoning_tokens": reasoning_tokens},
-        "total_tokens": input_tokens + output_tokens,
-    }
+def responses_request_to_chat(request: ResponsesRequest) -> dict[str, Any]:
+    return translate_request(request).chat
 
 
-def _custom_input(arguments: Any) -> str:
-    text = str(arguments or "")
-    try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError:
-        return text
-    if isinstance(parsed, Mapping) and isinstance(parsed.get("input"), str):
-        return parsed["input"]
-    return text
-
-
-def _function_identity(
-    chat_name: str,
-    namespace_functions: Mapping[str, NamespaceFunction],
-) -> tuple[str, str | None]:
-    identity = namespace_functions.get(chat_name)
-    if identity is None:
-        return chat_name, None
-    return identity.name, identity.namespace
-
-
-def output_from_chat(
-    chat_payload: Mapping[str, Any],
+def response_output_to_chat_messages(
+    output: list[dict[str, Any]],
     *,
-    custom_tool_names: set[str] | None = None,
-    namespace_functions: Mapping[str, NamespaceFunction] | None = None,
+    conversion: ResponsesConversion | None = None,
 ) -> list[dict[str, Any]]:
-    choice = (chat_payload.get("choices") or [{}])[0]
-    message = choice.get("message") if isinstance(choice, Mapping) else {}
-    message = message if isinstance(message, Mapping) else {}
-    output: list[dict[str, Any]] = []
-    custom_tool_names = custom_tool_names or set()
-    namespace_functions = namespace_functions or {}
-    item_status = (
-        "incomplete" if choice.get("finish_reason") == "length" else "completed"
-    )
-    text = message.get("content")
-    if text is not None:
-        output.append(
-            {
-                "id": "msg_" + uuid.uuid4().hex,
-                "type": "message",
-                "status": item_status,
-                "role": "assistant",
-                "content": [
-                    {
-                        "type": "output_text",
-                        "text": str(text),
-                        "annotations": [],
-                        "logprobs": [],
-                    }
-                ],
-            }
+    """Materialize one Responses result as a single assistant turn for replay."""
+
+    text: list[str] = []
+    reasoning: list[str] = []
+    tool_calls: list[dict[str, Any]] = []
+    flat_names = {
+        (identity.namespace, identity.name): flat_name
+        for flat_name, identity in (
+            conversion.namespace_functions.items() if conversion is not None else ()
         )
-    for tool_call in message.get("tool_calls") or []:
-        if not isinstance(tool_call, Mapping):
-            continue
-        function = tool_call.get("function")
-        if not isinstance(function, Mapping):
-            continue
-        chat_name = str(function.get("name") or "").strip()
-        if not chat_name:
-            continue
-        name, namespace = _function_identity(chat_name, namespace_functions)
-        if chat_name in custom_tool_names:
-            item = {
-                "id": "ctc_" + uuid.uuid4().hex,
-                "type": "custom_tool_call",
-                "call_id": str(tool_call.get("id") or "call_" + uuid.uuid4().hex),
-                "name": name,
-                "input": _custom_input(function.get("arguments")),
-            }
-            if namespace is not None:
-                item["namespace"] = namespace
-            output.append(item)
-            continue
-        item = {
-            "id": "fc_" + uuid.uuid4().hex,
-            "type": "function_call",
-            "status": item_status,
-            "call_id": str(tool_call.get("id") or "call_" + uuid.uuid4().hex),
-            "name": name,
-            "arguments": str(function.get("arguments") or ""),
-        }
-        if namespace is not None:
-            item["namespace"] = namespace
-        output.append(item)
-    return output
-
-
-def payload_from_chat(
-    chat_payload: Mapping[str, Any],
-    *,
-    response_id: str,
-    created_at: int | None = None,
-    status: str | None = None,
-    output: list[dict[str, Any]] | None = None,
-    response_fields: Mapping[str, Any] | None = None,
-    custom_tool_names: set[str] | None = None,
-    namespace_functions: Mapping[str, NamespaceFunction] | None = None,
-    error: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    choice = (chat_payload.get("choices") or [{}])[0]
-    finish_reason = choice.get("finish_reason") if isinstance(choice, Mapping) else None
-    final_status = status or (
-        "incomplete" if finish_reason == "length" else "completed"
-    )
-    fields = {"tool_choice": "auto", "tools": [], **dict(response_fields or {})}
-    payload: dict[str, Any] = {
-        "id": response_id,
-        "object": "response",
-        "created_at": int(
-            created_at
-            if created_at is not None
-            else (chat_payload.get("created") or time.time())
-        ),
-        "status": final_status,
-        "error": dict(error) if error is not None else None,
-        "incomplete_details": (
-            {"reason": "max_output_tokens"} if final_status == "incomplete" else None
-        ),
-        "model": chat_payload.get("model"),
-        "output": (
-            output_from_chat(
-                chat_payload,
-                custom_tool_names=custom_tool_names,
-                namespace_functions=namespace_functions,
-            )
-            if output is None
-            else output
-        ),
-        "parallel_tool_calls": bool(fields.pop("parallel_tool_calls", True)),
-        "usage": _usage(chat_payload.get("usage")),
-        **fields,
     }
-    if final_status == "completed":
-        payload["completed_at"] = time.time()
-    return payload
-
-
-def _sse(event: str, payload: Mapping[str, Any]) -> str:
-    return f"event: {event}\ndata: {json.dumps(payload)}\n\n"
-
-
-async def _iter_sse_data(body_iterator: Any) -> AsyncIterator[str]:
-    pending = ""
-    async for raw in body_iterator:
-        pending += raw.decode() if isinstance(raw, bytes) else str(raw)
-        while "\n\n" in pending:
-            frame, pending = pending.split("\n\n", 1)
-            data_lines = [
-                line[6:] for line in frame.splitlines() if line.startswith("data: ")
-            ]
-            if data_lines:
-                yield "\n".join(data_lines)
-            elif frame.startswith(":"):
-                # SSE comment-only frame — the pre-first-token keep-alive
-                # from the chat lane (#358). Without this branch a long prefill
-                # puts zero bytes on the wire between response.in_progress and
-                # the first token, so strict client and proxy read-timeouts kill
-                # the connection while the engine is still computing. Forward it
-                # verbatim so stream_from_chat_sse restates it; the leading ":"
-                # is unambiguous because data payloads here are JSON or
-                # "[DONE]".
-                yield frame
-    if pending.strip():
-        data_lines = [
-            line[6:] for line in pending.splitlines() if line.startswith("data: ")
-        ]
-        if data_lines:
-            yield "\n".join(data_lines)
-        elif pending.startswith(":"):
-            # The body can end inside a frame; a trailing comment is still
-            # liveness, so apply the same rule instead of dropping it.
-            yield pending
-
-
-async def stream_from_chat_sse(
-    body_iterator: Any,
-    *,
-    response_id: str,
-    model: str,
-    response_fields: Mapping[str, Any],
-    custom_tool_names: set[str],
-    namespace_functions: Mapping[str, NamespaceFunction],
-) -> AsyncIterator[str]:
-    created = int(time.time())
-    output: list[dict[str, Any]] = []
-    text_item: dict[str, Any] | None = None
-    text_chunks: list[str] = []
-    tool_items: dict[int, dict[str, Any]] = {}
-    final_chat: dict[str, Any] | None = None
-    sequence_number = 0
-
-    def event_payload(event_type: str, **payload: Any) -> dict[str, Any]:
-        nonlocal sequence_number
-        sequence_number += 1
-        return {"type": event_type, "sequence_number": sequence_number, **payload}
-
-    def base(status: str) -> dict[str, Any]:
-        fields = dict(response_fields)
-        return {
-            "id": response_id,
-            "object": "response",
-            "created_at": created,
-            "status": status,
-            "error": None,
-            "incomplete_details": None,
-            "model": model,
-            "output": output,
-            "parallel_tool_calls": bool(fields.pop("parallel_tool_calls", True)),
-            "usage": None,
-            **fields,
-        }
-
-    yield _sse(
-        "response.created",
-        event_payload("response.created", response=base("in_progress")),
-    )
-    yield _sse(
-        "response.in_progress",
-        event_payload("response.in_progress", response=base("in_progress")),
-    )
-    try:
-        async for data in _iter_sse_data(body_iterator):
-            if data == "[DONE]":
-                break
-            if data.startswith(":"):
-                # Keep-alive comment from the chat lane (#358), emitted only
-                # while a long prefill has produced no token yet. Forwarding
-                # the comment alone would not be enough: it resets
-                # read-timeouts but produces no event, and clients that arm
-                # a watchdog over the parsed event stream (codex-rs:
-                # timeout(idle_timeout, stream.next()) in
-                # codex-api/src/sse/responses.rs) never see a comment disarm
-                # it. Restating it as a real response.in_progress does; base()
-                # already reports that status, and event_payload keeps
-                # sequence_number monotonic.
-                yield _sse(
-                    "response.in_progress",
-                    event_payload("response.in_progress", response=base("in_progress")),
-                )
-                continue
-            try:
-                chat_chunk = json.loads(data)
-            except json.JSONDecodeError as exc:
-                logging.getLogger("mtplx.server").error(
-                    "unhandled streaming error request_id=%s path=/v1/responses: %s: %s",
-                    response_id,
-                    type(exc).__name__,
-                    exc,
-                    exc_info=(type(exc), exc, exc.__traceback__),
-                )
-                message = f"failed to parse MTPLX SSE: {exc}"
-                yield _sse(
-                    "error",
-                    event_payload(
-                        "error", code="server_error", message=message, param=None
-                    ),
-                )
-                failed = base("failed")
-                failed["error"] = {"code": "server_error", "message": message}
-                yield _sse(
-                    "response.failed",
-                    event_payload("response.failed", response=failed),
-                )
-                return
-            if "error" in chat_chunk:
-                raw_error = chat_chunk.get("error") or {}
-                if not isinstance(raw_error, Mapping):
-                    raw_error = {"message": str(raw_error)}
-                message = str(raw_error.get("message") or raw_error)
-                code = str(raw_error.get("code") or "server_error")
-                yield _sse(
-                    "error",
-                    event_payload(
-                        "error",
-                        code=code,
-                        message=message,
-                        param=raw_error.get("param"),
-                    ),
-                )
-                failed = base("failed")
-                failed["error"] = {"code": "server_error", "message": message}
-                yield _sse(
-                    "response.failed",
-                    event_payload("response.failed", response=failed),
-                )
-                return
-            final_chat = chat_chunk
-            choice = (chat_chunk.get("choices") or [{}])[0]
-            delta = choice.get("delta") if isinstance(choice, Mapping) else {}
-            delta = delta if isinstance(delta, Mapping) else {}
-            text = delta.get("content")
-            if isinstance(text, str) and text:
-                if text_item is None:
-                    text_item = {
-                        "id": "msg_" + uuid.uuid4().hex,
-                        "type": "message",
-                        "status": "in_progress",
-                        "role": "assistant",
-                        "content": [],
-                    }
-                    output.append(text_item)
-                    output_index = len(output) - 1
-                    yield _sse(
-                        "response.output_item.added",
-                        event_payload(
-                            "response.output_item.added",
-                            output_index=output_index,
-                            item=text_item,
-                        ),
-                    )
-                    part = {"type": "output_text", "text": "", "annotations": []}
-                    text_item["content"].append(part)
-                    yield _sse(
-                        "response.content_part.added",
-                        event_payload(
-                            "response.content_part.added",
-                            item_id=text_item["id"],
-                            output_index=output_index,
-                            content_index=0,
-                            part=part,
-                        ),
-                    )
-                text_chunks.append(text)
-                text_item["content"][0]["text"] = "".join(text_chunks)
-                yield _sse(
-                    "response.output_text.delta",
-                    event_payload(
-                        "response.output_text.delta",
-                        item_id=text_item["id"],
-                        output_index=output.index(text_item),
-                        content_index=0,
-                        delta=text,
-                        logprobs=[],
-                    ),
-                )
-            for raw_tool in delta.get("tool_calls") or []:
-                if not isinstance(raw_tool, Mapping):
-                    continue
-                index = int(raw_tool.get("index") or 0)
-                item = tool_items.setdefault(
-                    index,
-                    {
-                        "id": None,
-                        "call_id": None,
-                        "chat_name": None,
-                        "name": None,
-                        "namespace": None,
-                        "arguments": "",
-                        "raw_arguments": "",
-                        "custom": False,
-                        "output_index": None,
-                    },
-                )
-                if raw_tool.get("id"):
-                    item["call_id"] = str(raw_tool["id"])
-                function = raw_tool.get("function")
-                if isinstance(function, Mapping):
-                    if function.get("name"):
-                        item["chat_name"] = str(function["name"])
-                        item["name"], item["namespace"] = _function_identity(
-                            item["chat_name"], namespace_functions
-                        )
-                    arguments = function.get("arguments")
-                    if arguments is not None:
-                        argument_text = str(arguments)
-                        item["arguments"] += argument_text
-                        item["raw_arguments"] += argument_text
-                if item["output_index"] is None and item["name"]:
-                    item["custom"] = item["chat_name"] in custom_tool_names
-                    item["id"] = (
-                        "ctc_" if item["custom"] else "fc_"
-                    ) + uuid.uuid4().hex
-                    item["call_id"] = item["call_id"] or "call_" + uuid.uuid4().hex
-                    item["output_index"] = len(output)
-                    if item["custom"]:
-                        output_item = {
-                            "id": item["id"],
-                            "type": "custom_tool_call",
-                            "call_id": item["call_id"],
-                            "name": item["name"],
-                            "input": "",
-                        }
-                    else:
-                        output_item = {
-                            "id": item["id"],
-                            "type": "function_call",
-                            "status": "in_progress",
-                            "call_id": item["call_id"],
-                            "name": item["name"],
-                            "arguments": "",
-                        }
-                    if item["namespace"] is not None:
-                        output_item["namespace"] = item["namespace"]
-                    output.append(output_item)
-                    yield _sse(
-                        "response.output_item.added",
-                        event_payload(
-                            "response.output_item.added",
-                            output_index=item["output_index"],
-                            item=output[-1],
-                        ),
-                    )
-                if (
-                    item["output_index"] is not None
-                    and item["arguments"]
-                    and not item["custom"]
-                ):
-                    output[item["output_index"]]["arguments"] += item["arguments"]
-                    yield _sse(
-                        "response.function_call_arguments.delta",
-                        event_payload(
-                            "response.function_call_arguments.delta",
-                            item_id=item["id"],
-                            output_index=item["output_index"],
-                            delta=item["arguments"],
-                        ),
-                    )
-                    item["arguments"] = ""
-                elif item["custom"]:
-                    item["arguments"] = ""
-    except (asyncio.CancelledError, GeneratorExit):
-        raise
-    except Exception as exc:
-        logging.getLogger("mtplx.server").error(
-            "unhandled streaming error request_id=%s path=/v1/responses: %s: %s",
-            response_id,
-            type(exc).__name__,
-            exc,
-            exc_info=(type(exc), exc, exc.__traceback__),
-        )
-        message = str(exc)
-        yield _sse(
-            "error",
-            event_payload("error", code="server_error", message=message, param=None),
-        )
-        failed = base("failed")
-        failed["error"] = {"code": "server_error", "message": message}
-        yield _sse("response.failed", event_payload("response.failed", response=failed))
-        return
-    finally:
-        if hasattr(body_iterator, "aclose"):
-            with suppress(Exception):
-                await body_iterator.aclose()
-
-    if final_chat is None:
-        message = "MTPLX stream ended without a terminal chat chunk"
-        logging.getLogger("mtplx.server").error(
-            "unhandled streaming error request_id=%s path=/v1/responses: %s",
-            response_id,
-            message,
-        )
-        yield _sse(
-            "error",
-            event_payload("error", code="server_error", message=message, param=None),
-        )
-        failed = base("failed")
-        failed["error"] = {"code": "server_error", "message": message}
-        yield _sse("response.failed", event_payload("response.failed", response=failed))
-        return
-
-    final_choice = (final_chat.get("choices") or [{}])[0]
-    finish_reason = (
-        final_choice.get("finish_reason") if isinstance(final_choice, Mapping) else None
-    )
-    terminal_status = "incomplete" if finish_reason == "length" else "completed"
-    if text_item is not None:
-        output_index = output.index(text_item)
-        yield _sse(
-            "response.output_text.done",
-            event_payload(
-                "response.output_text.done",
-                item_id=text_item["id"],
-                output_index=output_index,
-                content_index=0,
-                text=text_item["content"][0]["text"],
-                logprobs=[],
-            ),
-        )
-        yield _sse(
-            "response.content_part.done",
-            event_payload(
-                "response.content_part.done",
-                item_id=text_item["id"],
-                output_index=output_index,
-                content_index=0,
-                part=text_item["content"][0],
-            ),
-        )
-        text_item["status"] = terminal_status
-        yield _sse(
-            "response.output_item.done",
-            event_payload(
-                "response.output_item.done", output_index=output_index, item=text_item
-            ),
-        )
-    for item in tool_items.values():
-        output_index = item.get("output_index")
-        if output_index is None:
-            continue
-        output_item = output[int(output_index)]
-        if item["custom"]:
-            custom_input = _custom_input(item["raw_arguments"])
-            if custom_input:
-                yield _sse(
-                    "response.custom_tool_call_input.delta",
-                    event_payload(
-                        "response.custom_tool_call_input.delta",
-                        item_id=item["id"],
-                        output_index=output_index,
-                        delta=custom_input,
-                    ),
-                )
-            output_item["input"] = custom_input
-            yield _sse(
-                "response.custom_tool_call_input.done",
-                event_payload(
-                    "response.custom_tool_call_input.done",
-                    item_id=item["id"],
-                    output_index=output_index,
-                    input=custom_input,
-                ),
+    for item in output:
+        item_type = item.get("type")
+        if item_type in ("message", "reasoning"):
+            chunks = text if item_type == "message" else reasoning
+            chunks.extend(
+                part["text"] for part in item.get("content") or []
+                if isinstance(part.get("text"), str)
             )
-            yield _sse(
-                "response.output_item.done",
-                event_payload(
-                    "response.output_item.done",
-                    output_index=output_index,
-                    item=output_item,
-                ),
-            )
-            continue
-        yield _sse(
-            "response.function_call_arguments.done",
-            event_payload(
-                "response.function_call_arguments.done",
-                item_id=item["id"],
-                output_index=output_index,
-                name=item["name"],
-                arguments=output_item["arguments"],
-            ),
-        )
-        output_item["status"] = terminal_status
-        yield _sse(
-            "response.output_item.done",
-            event_payload(
-                "response.output_item.done",
-                output_index=output_index,
-                item=output_item,
-            ),
-        )
-    final = payload_from_chat(
-        final_chat,
-        response_id=response_id,
-        created_at=created,
-        output=output,
-        response_fields=response_fields,
-        custom_tool_names=custom_tool_names,
-        namespace_functions=namespace_functions,
-    )
-    terminal_event = (
-        "response.incomplete"
-        if final["status"] == "incomplete"
-        else "response.completed"
-    )
-    yield _sse(terminal_event, event_payload(terminal_event, response=final))
+        elif item_type in ("function_call", "custom_tool_call"):
+            name = item["name"]
+            if namespace := item.get("namespace"):
+                name = flat_names.get((namespace, name), name)
+            arguments = item.get("arguments") or ""
+            if item_type == "custom_tool_call":
+                arguments = json.dumps(
+                    {"input": item.get("input") or ""},
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                )
+            tool_calls.append({
+                "id": item["call_id"],
+                "type": "function",
+                "function": {"name": name, "arguments": arguments},
+            })
+    if not (any(text) or any(reasoning) or tool_calls):
+        return []
+    message: dict[str, Any] = {"role": "assistant", "content": "".join(text)}
+    if reasoning:
+        message["reasoning_content"] = "".join(reasoning)
+    if tool_calls:
+        message["tool_calls"] = tool_calls
+    return [message]

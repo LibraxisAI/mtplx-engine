@@ -289,6 +289,7 @@ def _capture_stream_generator(monkeypatch):
         return Response("captured")
 
     monkeypatch.setattr(openai, "StreamingResponse", capture_streaming_response)
+    monkeypatch.setattr(openai, "_TurnStreamingResponse", capture_streaming_response)
     return captured
 
 

@@ -18,7 +18,7 @@ pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient
 
 from mtplx.server import openai
-from mtplx.server import responses as responses_api
+from mtplx.server.protocols import responses as responses_api
 from mtplx.server.openai import create_app
 from tests.test_server_openai import (
     CaptureTokenizer,
@@ -142,6 +142,30 @@ def test_a_call_after_a_user_message_still_opens_its_own_turn():
         ("assistant", "", ["c1"]),
         ("tool", "x", []),
     ]
+
+
+def test_native_reasoning_replays_with_the_preamble_and_call():
+    reasoning = {
+        "type": "reasoning",
+        "id": "rs_native",
+        "summary": [],
+        "content": [{"type": "reasoning_text", "text": "Read the importer."}],
+    }
+    messages = _messages(
+        [
+            _user("Fix the bug."),
+            reasoning,
+            _assistant("Reading the importer first:"),
+            _call("c1", "ls"),
+            _output("c1", "a.py"),
+        ]
+    )
+    assert _shape(messages) == [
+        ("user", "Fix the bug.", []),
+        ("assistant", "Reading the importer first:", ["c1"]),
+        ("tool", "a.py", []),
+    ]
+    assert messages[1]["reasoning_content"] == "Read the importer."
 
 
 def test_the_merged_turn_reaches_the_chat_template_through_the_server(monkeypatch):
